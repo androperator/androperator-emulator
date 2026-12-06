@@ -1,0 +1,65 @@
+// AVD discovery for leases: names, content directories (realpath) and form, read the
+// way the emulator reads them (docs/lease-states.md, deviation 8).
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { userInfo } from "node:os";
+import { dirname, join } from "node:path";
+import type { AvdInfo } from "./host.js";
+
+export function leaseAvdHome(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.ANDROID_AVD_HOME?.trim()) return env.ANDROID_AVD_HOME.trim();
+  if (env.ANDROID_USER_HOME?.trim()) return join(env.ANDROID_USER_HOME.trim(), "avd");
+  return join(userInfo().homedir, ".android", "avd");
+}
+
+function readIni(path: string): Record<string, string> {
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch { return {}; }
+  const map: Record<string, string> = {};
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    const index = line.indexOf("=");
+    if (!line || line.startsWith("#") || index <= 0) continue;
+    map[line.slice(0, index).trim()] = line.slice(index + 1).trim();
+  }
+  return map;
+}
+
+export function formFor(device: string | undefined, sysdir: string): AvdInfo["form"] {
+  const text = `${device ?? ""} ${sysdir}`.toLowerCase();
+  const words = new Set(text.split(/[^a-z0-9]+/));
+  if (text.includes("wear")) return "wear";
+  if (words.has("tv") || text.includes("android-tv") || text.includes("google-tv")) return "tv";
+  if (text.includes("automotive")) return "auto";
+  if (text.includes("fold") || text.includes("flip")) return "fold";
+  if (text.includes("tablet") || ["nexus_7", "nexus_9", "nexus_10"].some((w) => words.has(w))) return "tablet";
+  return "phone";
+}
+
+const isDir = (path: string) => { try { return statSync(path).isDirectory(); } catch { return false; } };
+
+export function discoverAvds(home: string = leaseAvdHome()): AvdInfo[] {
+  let entries: string[];
+  try { entries = readdirSync(home); } catch { return []; }
+  const avds: AvdInfo[] = [];
+  for (const entry of entries.filter((e) => e.endsWith(".ini")).sort()) {
+    const name = entry.slice(0, -4);
+    const pointer = readIni(join(home, entry));
+    let dir = pointer.path ? pointer.path : join(home, `${name}.avd`);
+    if (!isDir(dir) && pointer["path.rel"]) dir = join(dirname(home), pointer["path.rel"]);
+    const config = readIni(join(dir, "config.ini"));
+    if (Object.keys(config).length === 0) continue;
+    const sysdir = config["image.sysdir.1"] ?? "";
+    const api = /android-(\d+)/.exec(sysdir) ?? /android-(\d+)/.exec(pointer.target ?? "");
+    const tags = `${config["tag.ids"] ?? ""},${config["tag.id"] ?? ""}`;
+    let path: string;
+    try { path = realpathSync(dir); } catch { continue; }
+    avds.push({
+      name,
+      path,
+      api: api ? Number(api[1]) : null,
+      form: formFor(config["hw.device.name"], sysdir),
+      playStore: config["PlayStore.enabled"] === "true" || tags.includes("playstore"),
+    });
+  }
+  return avds;
+}

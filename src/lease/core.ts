@@ -201,7 +201,24 @@ export class Section {
 
   // --- reconcile ------------------------------------------------------------
 
+  staleReason(record: LeaseFileRecord): string | null {
+    if (record.kind !== "lease") return null;
+    const now = this.host.now();
+    if (record.state === "failed") return "failed";
+    if (record.state === "stopping") return now - Date.parse(record.stoppingSince) > STUCK_STOPPING_MS ? "stuck stopping" : null;
+    if (Date.parse(record.expiresAt) <= now) return "expired";
+    if (record.owner.host === this.host.thisHost() && record.owner.worktree && !this.host.pathExists(record.owner.worktree)) return "owner worktree deleted";
+    return null;
+  }
+
   async reconcile(path: string, sdkFilesConsistent: (record: Extract<LeaseFileRecord, { kind: "sdk" }>) => Promise<boolean>): Promise<void> {
+    // R0: complete interrupted replacements first.
+    for (const stored of [...this.of(path).records]) {
+      const record = stored.record;
+      const replaceable = record.kind === "idle" || (record.kind === "lease" && record.state !== "stopping" && this.staleReason(record) !== null);
+      const named = this.of(path).records.some((other) => other !== stored && "replaces" in other.record && other.record.replaces === record.id);
+      if (replaceable && named) this.remove(stored);
+    }
     for (const stored of [...this.of(path).records]) {
       const record = stored.record;
       if (record.kind === "ordinary" && (record.state === "booting" || record.state === "failed")) {
