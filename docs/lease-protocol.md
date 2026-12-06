@@ -1,0 +1,249 @@
+# Emulator lease protocol
+
+This document freezes the machine interface for emulator leases: CLI commands,
+flags, result fields, error codes, capability semantics and the library API that
+consumers (Androperator, ADBuddy, Action Launcher Redux) build on. The behavior
+behind each command is defined in [lease-states.md](lease-states.md). Changes to
+anything here are protocol changes and need a version bump of `leaseSchema` or the
+package's `protocolVersion`.
+
+## Platforms and capability
+
+Leases are supported on macOS on Apple silicon (`process.platform === "darwin"`
+and `process.arch === "arm64"`) with the packaged `lease-helper` present and
+runnable. `androperator-emulator --version` reports:
+
+```json
+{
+  "name": "@androperator/emulator",
+  "version": "0.4.0",
+  "protocolVersion": 1,
+  "capabilities": ["catalog.profiles", "catalog.images", "dhu", "lease"],
+  "leaseSchema": 2,
+  "leaseRoot": "/Users/me/.androperator/emulators"
+}
+```
+
+`lease` and `leaseSchema` appear only where leases work. `leaseRoot` appears
+wherever the root resolves. A consumer must treat a missing `lease` capability as
+"leases unavailable". On Linux and Intel Macs, `lease …` commands fail with
+`LEASE_UNSUPPORTED_PLATFORM`, and the guarded ordinary commands run unleased with
+the same arguments and results. On a supported Mac whose helper is missing or
+fails its `version` probe, `lease` commands and every guarded mutation fail with
+`LEASE_HELPER_UNAVAILABLE`; nothing falls back to unleased behavior.
+
+## Envelope and exit codes
+
+Unchanged: one JSON object on stdout, `{"protocolVersion":1,"ok":true,"data":…}` or
+`{"protocolVersion":1,"ok":false,"error":{"code","message","details?"}}`. Exit 0 on
+success, 1 on an operation failure, 2 on a usage error (`USAGE`). Human-readable
+progress, if any, goes to stderr.
+
+## Common values
+
+| Value | Format |
+| --- | --- |
+| Duration flags | `<n>[s|m|h]`, default unit minutes, `n` a non-negative integer (`90s`, `30m`, `2h`). |
+| Times in results | ISO 8601 UTC strings (`expiresAt`), plus `expiresInSeconds` (integer, may be negative). |
+| Lease ID | 8 lowercase hex characters. |
+| Serial | `emulator-<port>`. |
+| Console ports | Even ports 5554–5584; `--port` must be one of them. |
+| Owner | `{label, worktree, host}`, each a string or null. `label` defaults to `$ANDROPERATOR_LEASE_OWNER`, then `$CLAUDE_SESSION_ID`, then `$CODEX_THREAD_ID`; `worktree` to the Git top level of the working directory (or the directory); `host` to the host name. |
+
+## Commands
+
+All `lease` commands accept `--output json` and `--json` like every other command.
+
+### `lease status`
+
+Data: `{root, endpoint, maintenance, avds: [...], orphans: [...]}`. Each AVD entry:
+
+| Field | Type |
+| --- | --- |
+| `name` | string |
+| `aliases` | string[] (other names for the same directory) |
+| `api` | integer or null |
+| `form` | `phone`, `fold`, `tablet`, `wear`, `tv`, `auto` |
+| `playStore` | boolean |
+| `serial` | string or null |
+| `state` | `free`, `leased`, `idle`, `stale`, `stopping`, `reserved`, `corrupt`, `unleased-running` |
+| `holder` | null, or `{lease, kind, recordState, owner, purpose, expiresAt, expiresInSeconds, staleReason, note, heldAs}` |
+| `recordFile` | string or null |
+
+`orphans` lists records whose AVD this host no longer defines, with the same
+`holder` and `recordFile` fields.
+
+### `lease acquire`
+
+```
+lease acquire --purpose P [--avd NAME | --api N --form F --playstore] [--port P]
+  [--ttl D] [--wait D] [--boot-timeout D] [--window] [--audio]
+  [--take-running] [--reclaim] [--owner L] [--worktree PATH] [--owner-host H]
+```
+
+`--take-running` and `--reclaim` require `--avd`. `--ttl` defaults to 60m,
+`--boot-timeout` to 180s, `--wait` to 0. Data: `{lease, avd, serial, endpoint,
+expiresAt, expiresInSeconds, expired, adopted, reclaimed, launch}` where `adopted`
+is true for idle handoffs and `--take-running`, `reclaimed` is the replaced lease ID
+or null, and `launch` is `{id, pid, log}` or null.
+
+### `lease check --lease ID [--serial S] [--avd NAME ...]`
+
+Data: `{lease, avd, serial, expiresAt, expiresInSeconds}`. `--avd` may be repeated;
+it matches the recorded name or any alias. Exit 0 only when the lease holds the
+device right now.
+
+### `lease renew --lease ID [--ttl D]`
+
+Data: `{lease, avd, expiresAt, expiresInSeconds}`.
+
+### `lease restart --lease ID [--window] [--audio] [--boot-timeout D]`
+
+Data: `{lease, avd, serial, expiresAt, expiresInSeconds, expired, launch}`.
+
+### `lease release --lease ID [--stop]`
+
+Data: `{released, avd, stopped}`.
+
+### `lease recover --avd NAME`
+
+Data: `{avd, recovered, signaled, record}` where `signaled` lists the signals sent
+(`[]`, `["SIGTERM"]` or `["SIGTERM","SIGKILL"]`) and `record` is the removed record's
+kind and ID.
+
+### `lease maintenance on|off|status`
+
+Data: `{maintenance: boolean}`.
+
+### Guarded ordinary commands
+
+These replace the current `start` and `stop`.
+
+| Command | Data |
+| --- | --- |
+| `start NAME --mode quick|cold|wipe [--window] [--audio] [--lease ID]` | `{avdName, serial, booted, started}`; `started` is false when the AVD was already running unleased. With `--lease`, it is `lease restart` and returns that data. |
+| `stop --serial S [--lease ID]` | `{avdName, serial, stopped}`. With `--lease`, it is `lease release --stop`. |
+
+`create`, `delete` and `storage` keep their arguments and results; on supported
+Macs they run as guarded SDK mutations.
+
+## Error codes
+
+Existing codes are unchanged. New codes:
+
+| Code | Meaning |
+| --- | --- |
+| `LEASE_UNSUPPORTED_PLATFORM` | Leases are not supported on this platform. |
+| `LEASE_HELPER_UNAVAILABLE` | The packaged helper is missing or failed its probe on a supported Mac. |
+| `LEASE_STORE_ERROR` | The root, lock or records could not be read or written (including a network filesystem). |
+| `LEASE_LOCK_TIMEOUT` | The fleet lock was not acquired in time; `details.holders` lists PIDs and commands from `lsof` when available. |
+| `LEASE_MAINTENANCE` | Maintenance is on. |
+| `LEASE_NO_MATCHING_AVD` | No AVD on this host meets the request. |
+| `LEASE_NONE_AVAILABLE` | Matching AVDs exist but none is free within `--wait`. |
+| `LEASE_HELD` | Another lease holds the AVD (`details.staleReason` when stale). |
+| `LEASE_RUNNING_UNLEASED` | The AVD runs without a live lease; `--take-running` is needed. |
+| `LEASE_RESERVED` | An ordinary or SDK reservation blocks the AVD. |
+| `LEASE_CORRUPT_RECORD` | A corrupt record blocks the AVD; `details.file` names it. |
+| `LEASE_NOT_FOUND` | No such lease (released, reclaimed, or never existed). |
+| `LEASE_NOT_READY` | The lease is not `ready`. |
+| `LEASE_EXPIRED` | The lease expired; renew it. |
+| `LEASE_ENDPOINT_MISMATCH` | This process uses a different ADB endpoint than the record. |
+| `LEASE_REMOTE_ENDPOINT` | The configured ADB endpoint is not local. |
+| `LEASE_WRONG_DEVICE` | The device is not the leased AVD on the expected serial. |
+| `LEASE_MARKER_MISMATCH` | The device marker names another lease. |
+| `LEASE_REBOOTED` | The device booted again since the lease took it. |
+| `LEASE_BOOT_UNCONFIRMED` | The boot ID could not be read during finalization. |
+| `LEASE_MARKER_FAILED` | The marker could not be written and read back. |
+| `LEASE_HANDOFF_FAILED` | An idle handoff could not complete; the emulator stays idle. |
+| `LEASE_NOT_GONE` | The emulator or a writer is not confirmed gone; the record is kept. `details.recover` is true when `lease recover --avd` is the next step. |
+| `LEASE_PORT_BUSY` | The requested or pinned port is not free. |
+| `LEASE_TARGET_CHANGED` | A pinned target no longer matches. |
+| `LEASE_OPTION_REFUSED` | An emulator option is not on the allowlist. |
+
+## ADB endpoint
+
+The endpoint is resolved the way `adb` resolves it: `ADB_SERVER_SOCKET`, else
+`ANDROID_ADB_SERVER_ADDRESS` and `ANDROID_ADB_SERVER_PORT`, else the default
+`tcp:localhost:5037`. It is normalized to `tcp:127.0.0.1:<port>`; `localhost`,
+`127.0.0.1` and `::1` are equivalent, and the default port is 5037.
+
+| Form | Support |
+| --- | --- |
+| default | supported |
+| explicit loopback TCP port (`ANDROID_ADB_SERVER_PORT=P`, `ADB_SERVER_SOCKET=tcp:127.0.0.1:P`) | supported; managed launches pass `ANDROID_ADB_SERVER_PORT=P` to the emulator so it registers with the same server |
+| `localfilesystem:` / `localabstract:` sockets | refused `LEASE_REMOTE_ENDPOINT`: an emulator registers only over TCP, so its registration cannot reach that server |
+| any non-loopback host | refused `LEASE_REMOTE_ENDPOINT` |
+
+Records store the normalized endpoint; operations through another endpoint fail
+`LEASE_ENDPOINT_MISMATCH`. Injected runners must report the endpoint they use
+(`RuntimeConfig.adbEndpoint`); a runner that cannot is refused for lease
+operations.
+
+## Held device commands
+
+Device commands that must not outlive the lock (`emu kill`, guarded settings
+writes) run under `lease-helper hold` as the package's **held device client**,
+`node dist/heldDeviceClient.js`, not the `adb` binary. The client:
+
+- speaks the ADB smart-socket protocol directly to the record's endpoint
+  (`host:transport:<serial>`, then `shell:<command>`), and fails if the server is
+  not listening. It never starts an ADB server, so no long-lived daemon can inherit
+  the lock.
+- speaks the emulator console protocol directly to `127.0.0.1:<console port>`,
+  authenticating with `~/.emulator_console_auth_token`, for `kill` and
+  `avd name`.
+- exits with the command's result: `{ok, stdout, exitCode}` on stdout.
+
+The ADB server is started (outside any lock-inheriting process) before a held
+command is dispatched; if it is gone by dispatch time, the held command fails and
+nothing is started under the lock. `RuntimeConfig.adb` and `RuntimeConfig.runner`
+are not used for held commands; they remain available for unguarded reads.
+
+## Emulator option allowlist
+
+Managed starts accept caller emulator options only from this list: `-no-window`,
+`-no-audio`, `-gpu <mode>`, `-no-boot-anim`, `-memory <MB>`, `-cores <n>`,
+`-camera-back <mode>`, `-camera-front <mode>`, `-netdelay <d>`, `-netspeed <s>`,
+`-feature <f>`, `-verbose`. Everything else fails `LEASE_OPTION_REFUSED`, in
+particular `-port`, `-ports`, `-avd`, `@NAME`, `-read-only`, `-no-snapshot-save`
+replacements, `-wipe-data` (use `--mode wipe`) and `-crash-report-mode`. The CLI
+exposes `--window`, `--audio` and `--mode`; the library takes the allowlist.
+
+## Containment allowlist
+
+Automatic cleanup of a launch that never registered requires its launcher and QEMU
+fingerprints to be on the allowlist shipped in `dist/containment-allowlist.json`:
+
+```json
+{ "version": 1, "entries": [ { "arch": "arm64", "emulatorVersion": "37.2.13.0",
+  "launcherSha256": "…", "qemuSha256": "…",
+  "launchOptions": ["-no-window", "-no-audio", "-no-snapshot", "-crash-report-mode", "disabled"] } ] }
+```
+
+An entry is added only after `scripts/containment-check.mjs` reports `contained:
+true` for that pair with the package's managed launch options. A launch whose
+fingerprints or options are not covered stays blocking until `lease recover`.
+
+## Library API (0.4.0)
+
+Additions, all asynchronous and all refusing with the codes above:
+
+| Export | Purpose |
+| --- | --- |
+| `leaseSupport(config)` | `{supported, reason, root, helper}` |
+| `leaseStatus(config)` | the `lease status` data |
+| `acquireLease(config, request)`, `checkLease(config, {lease, serial?, avds?})`, `renewLease(config, {lease, ttlSeconds})`, `restartLease(config, {lease, …})`, `releaseLease(config, {lease, stop})`, `recoverLease(config, {avd})`, `setLeaseMaintenance(config, on)` | the `lease` commands |
+| `startEmulator(config, {name, mode, options?, lease?})` | guarded start; returns `{avdName, serial, booted, started, handle}` where `handle` is an opaque launch handle |
+| `stopEmulator(config, {serial, lease?})` | guarded stop |
+| `pinTarget(config, {handle} | {lease} | {serial})` | issues a pinned target only when registration matches the handle's generation (or the lease is `ready`, or the serial's AVD has no record) under the lock; refuses `LEASE_TARGET_CHANGED` otherwise |
+| `writeDeviceSetting(config, target, {namespace, key, value})` | guarded settings write through the held device client |
+
+**Breaking changes in 0.4.0, every platform:** `startAvd(config, name, extraArgs)`
+is removed; use `startEmulator` with a mode and allowlisted options. The
+unrestricted SDK dispatcher `runAndroidSdkTool` is no longer exported; the public
+SDK surface keeps read-only operations. `stopAvd(config, name)` is replaced by
+`stopEmulator(config, {serial})`. A packed-library check proves that raw launch,
+AVD mutation and emulator stop are unreachable through the public surface, with
+the Desktop Head Unit exports (SDK extra install, ADB forward) accounted for
+explicitly. On Linux and Intel Macs these functions run unleased with the same
+arguments and the same option allowlist.
