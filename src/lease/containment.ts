@@ -37,3 +37,8 @@ export class ContainmentAllowlist {
     }
   }
 }
+
+/** The allowlist shipped with the package (dist/containment-allowlist.json). */
+export function packagedContainmentAllowlist(): ContainmentAllowlist {
+  return ContainmentAllowlist.load(new URL("../containment-allowlist.json", import.meta.url));
+}
