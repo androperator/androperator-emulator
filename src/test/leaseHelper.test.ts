@@ -1,12 +1,12 @@
 // Real-process acceptance tests for native/lease-helper.c (macOS arm64 only).
 //
-// The pause-and-kill schedules use the test build (build/lease-helper-test), which stops
-// itself with SIGSTOP at the point named by LEASE_HELPER_PAUSE. `npm run build:helper`
-// builds both binaries.
+// The pause-and-kill schedules use the test build (build/lease-helper-test), which waits
+// at the point named by LEASE_HELPER_PAUSE until the test resumes or kills it.
+// `npm run build:helper` builds both binaries.
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { LineReader, runLock, startHandoff, type Json } from "./fixtures/leaseHelperProcess.js";
@@ -20,6 +20,9 @@ const supported = process.platform === "darwin" && process.arch === "arm64";
 const workspace = mkdtempSync(join(tmpdir(), "lease-helper-"));
 const lockPath = join(workspace, "fleet.lock");
 writeFileSync(lockPath, "");
+const pauses = join(workspace, "pauses");
+mkdirSync(pauses);
+const pauseEnv = (point: string): NodeJS.ProcessEnv => ({ ...process.env, LEASE_HELPER_PAUSE: point, LEASE_HELPER_PAUSE_DIR: pauses });
 const spawned = new Set<number>();
 after(() => {
   for (const pid of spawned) {
@@ -62,7 +65,9 @@ async function waitFor(check: () => boolean | Promise<boolean>, what: string, ti
     await new Promise((done) => setTimeout(done, 20));
   }
 }
-const waitStopped = (pid: number) => waitFor(() => stat(pid).startsWith("T"), `${pid} to stop at its pause point`);
+const waitStopped = (pid: number) => waitFor(() => stat(pid).startsWith("T"), `${pid} to stop`);
+const waitPaused = (pid: number) => waitFor(() => existsSync(join(pauses, `${pid}.paused`)), `${pid} to reach its pause point`);
+const resume = (pid: number) => writeFileSync(join(pauses, `${pid}.resume`), "");
 const waitGone = (pid: number) => waitFor(() => !alive(pid), `${pid} to exit`);
 
 /** True when a fresh open file description can take the lock right now (it is released again). */
@@ -81,9 +86,10 @@ async function acquire(fd: number) {
 }
 
 /** A test parent process, killed by the test at the step its mode prints. */
-async function startDriver(mode: string, options: string[] = [], program: string[] = []) {
-  const child = spawn(process.execPath, [driver, releaseHelper, lockPath, mode, ...options, ...(program.length ? ["--", ...program] : [])], {
+async function startDriver(mode: string, options: string[] = [], program: string[] = [], pause?: string) {
+  const child = spawn(process.execPath, [driver, pause ? testHelper : releaseHelper, lockPath, mode, ...options, ...(program.length ? ["--", ...program] : [])], {
     stdio: ["ignore", "pipe", "inherit"],
+    env: pause ? pauseEnv(pause) : process.env,
   });
   track(child.pid);
   const line = await new LineReader(child.stdout!).next();
@@ -229,9 +235,9 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
 
     test("a helper killed after acquiring leaves the lock with Node until Node closes", async () => {
       const fd = openLock();
-      const run = runLock(testHelper, fd, 1_000, { ...process.env, LEASE_HELPER_PAUSE: "lock-acquired" });
+      const run = runLock(testHelper, fd, 1_000, pauseEnv("lock-acquired"));
       track(run.pid);
-      await waitStopped(run.pid);
+      await waitPaused(run.pid);
       process.kill(run.pid, "SIGKILL");
       const result = await run.done;
       assert.equal(result.output, null, "no success was reported");
@@ -262,7 +268,7 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
     test("the release build ignores pause points", async () => {
       const fd = openLock();
       try {
-        const result = await runLock(releaseHelper, fd, 0, { ...process.env, LEASE_HELPER_PAUSE: "lock-acquired" }).done;
+        const result = await runLock(releaseHelper, fd, 0, pauseEnv("lock-acquired")).done;
         assert.deepEqual(result.output, { ok: true });
       } finally {
         closeSync(fd);
@@ -337,13 +343,13 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       const fd = openLock();
       await acquire(fd);
       const launch = startHandoff(testHelper, "launch", fd, ["/usr/bin/touch", ran], {
-        env: { ...process.env, LEASE_HELPER_PAUSE: "launch-before-exec" },
+        env: pauseEnv("launch-before-exec"),
       });
       const report = identity(await launch.report.next());
       track(report.pid);
       closeSync(fd);
       launch.grant();
-      await waitStopped(report.pid);
+      await waitPaused(report.pid);
       assert.equal(await lockFree(), false, "still held before exec");
       process.kill(report.pid, "SIGKILL");
       assert.equal((await launch.exit).signal, "SIGKILL");
@@ -372,6 +378,19 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       await killDriver(granted);
       assert.ok(alive(report.pid));
       assert.equal(await lockFree(), true);
+      process.kill(report.pid, "SIGKILL");
+    });
+
+    test("parent death between permission and exec keeps the lock until exec, then frees it", async () => {
+      const granted = await startDriver("launch-grant", [], ["/bin/sleep", "30"], "launch-before-exec");
+      const report = identity(granted.line.report as Json);
+      track(report.pid);
+      await waitPaused(report.pid);
+      await killDriver(granted);
+      assert.equal(await lockFree(), false, "the helper's inherited copy still holds the lock");
+      resume(report.pid);
+      await waitFor(() => spawnSync("ps", ["-o", "comm=", "-p", String(report.pid)], { encoding: "utf8" }).stdout.includes("sleep"), "exec");
+      await waitFor(lockFree, "the lock to be released by exec");
       process.kill(report.pid, "SIGKILL");
     });
 
@@ -514,6 +533,24 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       assert.equal(await lockFree(), true);
     });
 
+    test("parent death between permission and exec leaves the held program holding the lock", async () => {
+      const holding = await startDriver("hold", [], ["/bin/sleep", "30"], "hold-before-exec");
+      const helper = identity(holding.line.helper as Json);
+      const child = identity(holding.line.child as Json);
+      track(helper.pid);
+      track(child.pid);
+      await waitPaused(child.pid);
+      await killDriver(holding);
+      assert.equal(await lockFree(), false);
+      resume(child.pid);
+      await waitFor(() => spawnSync("ps", ["-o", "comm=", "-p", String(child.pid)], { encoding: "utf8" }).stdout.includes("sleep"), "exec");
+      assert.equal(await lockFree(), false, "the program inherits the lock");
+      process.kill(child.pid, "SIGKILL");
+      await waitGone(child.pid);
+      await waitGone(helper.pid);
+      assert.equal(await lockFree(), true);
+    });
+
     test("a held command paused before dispatch blocks other lock takers until it exits, even after Node dies", async () => {
       const holding = await startDriver("hold", [], ["/bin/sh", "-c", "kill -STOP $$; exit 0"]);
       const helper = identity(holding.line.helper as Json);
@@ -536,7 +573,7 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       const fd = openLock();
       await acquire(fd);
       const hold = startHandoff(testHelper, "hold", fd, ["/bin/sleep", "30"], {
-        env: { ...process.env, LEASE_HELPER_PAUSE: "hold-waiting" },
+        env: pauseEnv("hold-waiting"),
         programStdout: "ignore",
       });
       closeSync(fd);
@@ -544,7 +581,7 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       const child = identity(await hold.report.next());
       track(child.pid);
       hold.grant();
-      await waitStopped(helper.pid);
+      await waitPaused(helper.pid);
       process.kill(helper.pid, "SIGKILL");
       await hold.exit;
       assert.equal(await lockFree(), false);

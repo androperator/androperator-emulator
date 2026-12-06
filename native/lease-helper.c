@@ -37,10 +37,21 @@
 #define EXIT_EXEC_FAILED 127
 
 #ifdef LEASE_HELPER_TEST_HOOKS
-/* Test builds stop themselves at a named point so tests can kill them there. */
+/* Test builds wait at the point named by LEASE_HELPER_PAUSE: they create
+ * $LEASE_HELPER_PAUSE_DIR/<pid>.paused and run on once <pid>.resume exists. A file
+ * wait, unlike SIGSTOP, behaves like a running helper when its parent dies (a stopped
+ * process in an orphaned group would get SIGHUP and SIGCONT from the kernel). */
 static void pause_point(const char *name) {
     const char *wanted = getenv("LEASE_HELPER_PAUSE");
-    if (wanted != NULL && strcmp(wanted, name) == 0) raise(SIGSTOP);
+    const char *dir = getenv("LEASE_HELPER_PAUSE_DIR");
+    if (wanted == NULL || dir == NULL || strcmp(wanted, name) != 0) return;
+    char paused[1024], resume[1024];
+    snprintf(paused, sizeof paused, "%s/%d.paused", dir, (int)getpid());
+    snprintf(resume, sizeof resume, "%s/%d.resume", dir, (int)getpid());
+    int fd = open(paused, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd >= 0) close(fd);
+    struct timespec wait = {0, 5 * 1000000L};
+    while (access(resume, F_OK) != 0) nanosleep(&wait, NULL);
 }
 #else
 #define pause_point(name) ((void)0)
@@ -109,6 +120,10 @@ static int close_others_on_exec(int keep) {
     struct proc_fdinfo *fds = malloc((size_t)size);
     if (fds == NULL) return -1;
     size = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, size);
+    if (size <= 0) {
+        free(fds);
+        return -1;
+    }
     int count = size / (int)sizeof(struct proc_fdinfo);
     int result = 0;
     for (int i = 0; i < count; i++) {
