@@ -72,10 +72,8 @@ sha256}, qemu {path, sha256}, options, log, phase, registered}`.
   `possibly-launched` (the exec-error pipe closed without a report).
 - `pid`, `pgid`, `startSec`, `startUsec` are null in `intent`.
 - `registered` becomes true when a lock section first finds the launch
-  registered: ADB lists the expected serial for this directory during this
-  generation, and that serial's emulator process is a member of the launch's
-  process group and runs the QEMU binary at `qemu.path` (its executable path from
-  `lease-helper procinfo`). **Every** lock section that finds this, whatever the
+  [registered](#classifications) (the single predicate "own launch registered").
+  `qemu.path` is stored as a realpath. **Every** lock section that finds this, whatever the
   operation, sets the flag before it acts on the record, so a launch whose starter
   died during the boot is still recorded as registered.
 
@@ -140,9 +138,12 @@ cannot identify makes every directory "cannot tell".
 `hostBoot` equals the current host boot): the recorded PID matches the recorded
 process identity, or the recorded process group has a live member.
 
-**Own launch registered**: own launch alive, ADB lists the record's serial, `emu
-avd name` on it resolves to the directory, and the serial's emulator process is a
-member of the recorded process group.
+**Own launch registered** (one predicate, used for the `launch.registered` flag,
+`own-registered`, R1, pinned-target issue and the starter's wait): own launch
+alive, ADB lists the record's serial, `emu avd name` on it resolves to the
+directory, and the serial's emulator process is a member of the recorded process
+group and its executable (from `lease-helper procinfo`, as a realpath) is
+`launch.qemu.path`.
 
 **Device state** of a record, the first that applies:
 
@@ -204,7 +205,10 @@ second inside the same lock section; on timeout they keep the record and fail
 Every operation except `lease status`, `lease renew`, `lease check` and `lease
 maintenance` first reconciles the records of each directory it is about to act on,
 in its lock section, before the conflict check. The first matching row applies to
-each record; a record not matched is left for the operation's own table.
+each record; a record not matched is left for the operation's own table. Reconcile
+checks the gone barrier **once, without waiting** (also inside F when R3 runs it),
+so it never holds the lock for the barrier bound; a record that fails is left for
+the operation's table.
 
 | Step | Record | Condition | Action |
 | --- | --- | --- | --- |
@@ -287,9 +291,10 @@ half-started launch. Launch options:
 
 ### Registration and boot wait
 
-Unlocked: poll every 3 seconds. The first time ADB lists the expected serial for
-the directory, take the lock briefly, recheck the generation, check the
-registration conditions under [Records](#records) and set `launch.registered`.
+Unlocked: poll every 3 seconds. On every poll where ADB lists the expected serial
+for the directory and the flag is not yet set, take the lock briefly, recheck the
+generation, evaluate "own launch registered" and, if it holds, set
+`launch.registered`.
 Continue until `sys.boot_completed=1` (lease starts) or registration (ordinary
 starts), up to the boot timeout (default 180 s).
 
@@ -411,7 +416,7 @@ maintenance. Sets `expiresAt = now + ttl`. Idle, reservation and corrupt records
 | conflict | refuse `LEASE_CONFLICTING_RECORDS` |
 | state `stopping` | F |
 | `ours` or `own-registered` | S |
-| `own-unregistered` | refuse `LEASE_NOT_GONE` (`details.recover = true`) |
+| `own-unregistered` | mark the lease `failed`, keep it, fail `LEASE_NOT_GONE` (`details.recover = true`; a failed lease is stale, so recover acts on it) |
 | `foreign` | refuse `LEASE_WRONG_DEVICE`, leaving that emulator alone |
 | `absent` | gone barrier |
 
@@ -452,12 +457,15 @@ Preconditions, per record: a `lease` record with no stale reason is skipped
 by R4's condition is skipped (`LEASE_NOT_GONE`); a corrupt record is skipped
 (`LEASE_CORRUPT_RECORD` with its file path; the operator inspects and deletes it).
 Skipped records are left untouched and the other records are still processed. No
-records: `LEASE_NOT_FOUND`.
+records before reconcile: `LEASE_NOT_FOUND`. Records reconcile removed are reported
+with `action: "removed"`; if none remain, recover succeeds.
 
 Then, for each record not skipped. If its device state cannot be classified
-("cannot tell", including a fleet-wide ADB failure) and it has a launch, recover
-marks it `stopping` and goes straight to step 4's signal path, which targets the
+("cannot tell", including a fleet-wide ADB failure) and its own launch is alive
+(which needs no ADB), recover marks it `stopping` and goes straight to step 4's signal path, which targets the
 exact recorded identity; step 6 then keeps it unless the barrier can be checked.
+Any other record whose state cannot be classified is kept unchanged (`kept`,
+`ADB_QUERY_FAILED`).
 
 1. If its device state is `foreign` and it is not `stopping`: discard ownership (as
    release does) and go to the next record.
