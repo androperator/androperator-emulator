@@ -71,10 +71,13 @@ sha256}, qemu {path, sha256}, options, log, phase, registered}`.
   persisted, permission not yet granted), `granted`, `exec-failed`, or
   `possibly-launched` (the exec-error pipe closed without a report).
 - `pid`, `pgid`, `startSec`, `startUsec` are null in `intent`.
-- `registered` becomes true, in a lock section, the first time ADB lists the
-  expected serial for this directory during this generation and that serial's
-  emulator process is a member of the launch's process group, running the QEMU
-  binary at `qemu.path` (checked with `lsof`).
+- `registered` becomes true when a lock section first finds the launch
+  registered: ADB lists the expected serial for this directory during this
+  generation, and that serial's emulator process is a member of the launch's
+  process group and runs the QEMU binary at `qemu.path` (its executable path from
+  `lease-helper procinfo`). **Every** lock section that finds this, whatever the
+  operation, sets the flag before it acts on the record, so a launch whose starter
+  died during the boot is still recorded as registered.
 
 Validation is strict. A record that does not parse, has unknown or missing fields,
 an invalid kind/state pair, a field set that does not match the table, a
@@ -154,7 +157,8 @@ member of the recorded process group.
 A record whose launch is alive and `launch.registered` is true but is not
 registered right now (ADB does not list its serial, for example while the ADB server
 restarts) is "cannot tell": the operation fails `ADB_QUERY_FAILED` and changes
-nothing.
+nothing. Exceptions: for a `stopping` record, F sends no `kill` and goes to the
+gone barrier; boot timeout and `lease recover` handle it as their tables say.
 
 So a recorded session that rebooted (a new boot ID in the same process) or was
 replaced (the same boot ID in another process) is `foreign`, not ours, unless the
@@ -317,7 +321,8 @@ Each candidate directory is classified:
 | one `lease`, stale, no `--reclaim` | any | held: `LEASE_HELD` with the stale reason (retryable) |
 | one `lease`, stale, `--reclaim`, endpoint differs | any | blocked: `LEASE_ENDPOINT_MISMATCH` |
 | one `lease/stopping` (stuck), `--reclaim` | any | F as the reclaimer; if the barrier passes, remove the record and continue as "none, not running"; otherwise blocked `LEASE_NOT_GONE` |
-| one `lease` (not `stopping`), stale, `--reclaim` | own launch alive but not registered | blocked: `LEASE_NOT_GONE` (`details.recover = true`) |
+| one `lease` (not `stopping`), stale, `--reclaim` | device state `own-unregistered` | blocked: `LEASE_NOT_GONE` (`details.recover = true`) |
+| one `lease` (not `stopping`), stale, `--reclaim` | device state cannot tell | blocked: `ADB_QUERY_FAILED` (with `--avd`, the acquire fails) |
 | one `lease` (not `stopping`), stale, `--reclaim` | running, ADB lists it, `--take-running`, and with `--port` the serial matches | **adopt**, replacing the stale record without the gone barrier |
 | one `lease` (not `stopping`), stale, `--reclaim` | running, ADB lists it, `--take-running`, `--port` serial differs | blocked: `LEASE_PORT_BUSY` |
 | one `lease` (not `stopping`), stale, `--reclaim` | running, ADB lists it, no `--take-running` | blocked: `LEASE_RUNNING_UNLEASED` |
@@ -345,8 +350,11 @@ naming any replaced record), launch, wait unlocked, finalize.
 **Adopt** and **idle handoff**: write `lease/booting` with the running serial and no
 launch; a handoff sets `expected` to the idle record's session. Finalize.
 
-**Finalize** (continuation section): require the same lease ID and generation and
-state `booting` (a `stopping` or `failed` record is never revived). Read the boot ID
+**Finalize** (continuation section): require the same lease ID and generation
+(else `LEASE_NOT_FOUND`) and state `booting`. A record that is no longer `booting`
+is never revived: a `stopping` record is finished with F (removed only if the
+barrier passes), a `failed` record is left alone, and the operation fails
+`LEASE_NOT_READY`. Read the boot ID
 on the expected serial (for an adoption, the serial must still list the directory);
 write and read back the marker; read the boot ID again (*deviation: Python read it
 only before the marker*); read the serial's emulator process identity. For a
@@ -369,7 +377,7 @@ kept), a `failed` record is left alone, and the operation fails
 | `own-registered` | S. If the barrier passes, a fresh lease is removed and a restarted lease marked `failed`; if it fails, the record stays `stopping` and the operation fails `LEASE_NOT_GONE`. |
 | `foreign` | leave it alone; a fresh lease is removed, a restarted lease marked `failed`. |
 | `absent` and the gone barrier passes | as `foreign`. |
-| otherwise (`own-unregistered`, or the barrier fails) | mark `failed` and keep the record; fail `EMULATOR_BOOT_TIMEOUT` with `details.recover = true`. |
+| otherwise (`own-unregistered`, cannot tell, or the barrier fails) | mark `failed` and keep the record; fail `EMULATOR_BOOT_TIMEOUT` with `details.recover = true`. |
 
 The operation fails `EMULATOR_BOOT_TIMEOUT` in every row unless it says otherwise.
 *Deviation: Python sent SIGTERM to its own launch.*
@@ -446,7 +454,10 @@ by R4's condition is skipped (`LEASE_NOT_GONE`); a corrupt record is skipped
 Skipped records are left untouched and the other records are still processed. No
 records: `LEASE_NOT_FOUND`.
 
-Then, for each record not skipped:
+Then, for each record not skipped. If its device state cannot be classified
+("cannot tell", including a fleet-wide ADB failure) and it has a launch, recover
+marks it `stopping` and goes straight to step 4's signal path, which targets the
+exact recorded identity; step 6 then keeps it unless the barrier can be checked.
 
 1. If its device state is `foreign` and it is not `stopping`: discard ownership (as
    release does) and go to the next record.
@@ -454,8 +465,10 @@ Then, for each record not skipped:
    step: a `lease` or `ordinary` record keeps its kind and fields; an `idle` record
    is replaced by an `ordinary/stopping` record with the same serial and session.
 3. If its device state is `ours` or `own-registered` (for a record without a
-   launch: it [process-matches](#process-match)): run the held console `kill`.
-4. Else if `own-unregistered`: re-verify immediately before signaling (the PID
+   launch: it [process-matches](#process-match)): run the held console `kill`,
+   then wait up to 20 s for the barrier.
+4. If the record has a launch whose own launch is still alive (registered or not,
+   after step 3 or without it): re-verify immediately before signaling (the PID
    matches the recorded process identity, and the recorded process group still has
    members). If it matches, send SIGTERM to the process group, wait up to 20 s for
    the barrier, then send SIGKILL to the group if the identity still matches, and
@@ -489,7 +502,7 @@ endpoint and the maintenance switch. Failure is an error, never an empty fleet.
 | `lease/stopping` or `ordinary/stopping` | `stopping` |
 | live `lease` record | `leased` |
 | stale `lease` record | `stale` |
-| `idle` record and the device is in its session | `idle` |
+| `idle` record that [process-matches](#process-match) (no guest read) | `idle` |
 | `ordinary/booting`, `ordinary/failed`, `sdk/writing` | `reserved` |
 | no record (or an idle record whose session is gone), running | `unleased-running` |
 | no record (or an idle record whose session is gone), not running | `free` |

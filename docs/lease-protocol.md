@@ -69,11 +69,11 @@ Data: `{root, endpoint, maintenance, avds: [...], orphans: [...]}`. Each AVD ent
 | `playStore` | boolean |
 | `serial` | string or null |
 | `state` | `free`, `leased`, `idle`, `stale`, `stopping`, `reserved`, `corrupt`, `unleased-running` |
-| `holder` | null, or `{lease, kind, recordState, owner, purpose, expiresAt, expiresInSeconds, staleReason, note, heldAs}` |
-| `recordFile` | string or null |
+| `holder` | null, or `{lease, kind, recordState, owner, purpose, expiresAt, expiresInSeconds, staleReason, note, heldAs}`; `heldAs` is the AVD name the record is filed under (an alias of `name` or `name` itself); fields that do not apply to the record's kind are null |
+| `recordFiles` | string[]: every record file of the directory (more than one in a conflict) |
 
 `orphans` lists records whose AVD this host no longer defines, with the same
-`holder` and `recordFile` fields.
+`holder` and `recordFiles` fields.
 
 ### `lease acquire`
 
@@ -112,7 +112,8 @@ Data: `{released, avd, stopped}`.
 
 ### `lease recover --avd NAME`
 
-Data: `{avd, recovered, records}`. `records` has one entry per record of the
+Data: `{avd, recovered, records}`. `recovered` is always true in success data
+(every record of the directory was cleared). `records` has one entry per record of the
 directory: `{kind, id, file, action, code, signaled, inconsistent, groupMembers}`,
 where `action` is `stopped`, `discarded`, `removed`, `skipped` or `kept`; `code` is
 the reason for `skipped` or `kept` (else null); `signaled` lists the signals sent
