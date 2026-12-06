@@ -112,9 +112,13 @@ Data: `{released, avd, stopped}`.
 
 ### `lease recover --avd NAME`
 
-Data: `{avd, recovered, signaled, records}` where `signaled` lists the signals sent
-(`[]`, `["SIGTERM"]` or `["SIGTERM","SIGKILL"]`) and `records` lists each removed
-record's `{kind, id, file, action}` (`action`: `stopped`, `discarded`, `removed`).
+Data: `{avd, recovered, records}`. `records` has one entry per record of the
+directory: `{kind, id, file, action, code, signaled, inconsistent, groupMembers}`,
+where `action` is `stopped`, `discarded`, `removed`, `skipped` or `kept`; `code` is
+the reason for `skipped` or `kept` (else null); `signaled` lists the signals sent
+for that record (`[]`, `["SIGTERM"]` or `["SIGTERM","SIGKILL"]`); `inconsistent` is
+the SDK file inconsistency or null; `groupMembers` lists PIDs left in a reused group
+or `[]`. A failure carries the same list in `details.records`.
 
 ### `lease maintenance on [--require-empty] | off | status`
 
@@ -150,7 +154,7 @@ or a device could not be identified), operations fail with the existing
 | `LEASE_HELPER_UNAVAILABLE` | The packaged helper is missing or failed its probe on a supported Mac. |
 | `LEASE_STORE_ERROR` | The root, lock or records could not be read or written (including a network filesystem). |
 | `LEASE_LOCK_TIMEOUT` | The fleet lock was not acquired in time; `details.holders` lists PIDs and commands from `lsof` when available. |
-| `LEASE_MAINTENANCE` | Maintenance is on. |
+| `LEASE_MAINTENANCE` | Maintenance is on. Existing holders can still check, renew and release. |
 | `LEASE_NO_MATCHING_AVD` | No AVD on this host meets the request. |
 | `LEASE_NONE_AVAILABLE` | Matching AVDs exist but none is free within `--wait`. |
 | `LEASE_HELD` | Another lease holds the AVD (`details.staleReason` when stale). |

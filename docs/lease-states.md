@@ -27,7 +27,7 @@ keeps today's unleased behavior, and `lease` commands fail with
 | Launch generation | The `launch.id` of the record's current launch (8 hex). A new launch of the same lease gets a new generation. |
 | Host boot | `kern.bootsessionuuid`, which changes on every host boot and does not move when the clock is set. |
 | Process identity | `{pid, startSec, startUsec}`, read with `lease-helper procinfo PID` (the kernel's process start time, to the microsecond). A process matches an identity only if the PID exists with that exact start time. |
-| Emulator process | For a serial `emulator-P` and a directory: the process listening on TCP `127.0.0.1:P`, the emulator console (found with `lsof -nP -iTCP:P -sTCP:LISTEN`), whose arguments name the AVD (`-avd N` or `@N`, for any alias or the filed name of one of its records). It does not need `-port` in its arguments, so emulators started by other tools (Android Studio, `emulator @N`) are identified too. No such listener, several, or a listener that does not name the AVD is "cannot tell" for that serial. |
+| Emulator process | For a serial `emulator-P` and a directory: the process listening on TCP `127.0.0.1:P`, the emulator console (found with `lsof -nP -iTCP@127.0.0.1:P -sTCP:LISTEN`; several lines from one PID count once), whose arguments name the AVD (`-avd N` or `@N`, for any alias or the filed name of one of its records). It does not need `-port` in its arguments, so emulators started by other tools (Android Studio, `emulator @N`) are identified too. No such listener, listeners from more than one PID, or a listener that does not name the AVD is "cannot tell" for that serial. |
 | Boot ID | `/proc/sys/kernel/random/boot_id` read from the guest. It changes on every guest boot but is restored by a snapshot load. |
 | Session | `{serial, bootId, process}`: a boot ID together with the identity of the emulator process serving the serial. A device is in a recorded session only when the serial lists the directory, the boot ID read from it matches, **and** its emulator process matches the recorded identity. The process identity rules out a snapshot restore of the same boot ID in another process. |
 | Marker | `/data/local/tmp/androperator-lease` on the guest, holding the lease ID. Written with read-back, removed with an on-device compare-and-delete. |
@@ -54,7 +54,7 @@ state must be absent.
 | `ordinary/booting` | set | null | set | `deadline` set; `replaces` |
 | `ordinary/stopping` | set | opt | opt | `stoppingSince` set; `deadline` set when it has a launch; `replaces` |
 | `ordinary/failed` | set | null | set | `deadline` set; `replaces` |
-| `sdk/writing` | absent | absent | absent | `operation` (`create`, `replace`, `delete`), `name`, `helper` and `child` process identities, `pgid` |
+| `sdk/writing` | absent | absent | absent | `operation` (`create`, `replace`, `delete`), `name`, `helper` and `child` process identities, `pgid`, `hostBoot` |
 
 Lease fields are `owner {label, worktree, host}`, `purpose`, `acquiredAt`,
 `expiresAt`, `pinned` and `replaces`. `lease` and `ordinary` records carry
@@ -121,7 +121,8 @@ never none. An unreadable `leases/` directory is an error, never an empty fleet.
     `lease status`, `lease renew` and `lease recover`.
 11. When `maintenance` exists in the root, every new lease operation and guarded
     mutation refuses `LEASE_MAINTENANCE`, except `lease status`, `lease renew`,
-    `lease maintenance` and `lease recover`. Continuation sections still run, so an
+    `lease check`, `lease release` (including `--stop` and `stop --serial S --lease
+    ID`), `lease maintenance` and `lease recover`, so existing holders can drain. Continuation sections still run, so an
     operation already under way finishes or fails cleanly.
 
 ## Classifications
@@ -146,9 +147,14 @@ member of the recorded process group.
 | --- | --- |
 | `ours` | The record has a session and the device is in it. |
 | `own-registered` | The record has no session, or is `stopping`, and its own launch is registered. |
-| `own-unregistered` | Own launch alive but not registered. |
+| `own-unregistered` | Own launch alive and `launch.registered` is false. |
 | `foreign` | The directory is running, and none of the above. |
 | `absent` | The directory is not running. |
+
+A record whose launch is alive and `launch.registered` is true but is not
+registered right now (ADB does not list its serial, for example while the ADB server
+restarts) is "cannot tell": the operation fails `ADB_QUERY_FAILED` and changes
+nothing.
 
 So a recorded session that rebooted (a new boot ID in the same process) or was
 replaced (the same boot ID in another process) is `foreign`, not ours, unless the
@@ -202,14 +208,13 @@ each record; a record not matched is left for the operation's own table.
 | R1 | `ordinary/booting`, `ordinary/failed` | own launch registered | remove (that start succeeded) |
 | R2 | `ordinary/booting`, `ordinary/failed` | passes the gone barrier | remove |
 | R3 | `ordinary/stopping` | after F, passes the gone barrier | remove |
-| R4 | `sdk/writing` | its process group is empty and neither recorded identity matches a live process | reconcile the AVD files (below); if consistent, remove; if not, keep it (recover removes it and reports the inconsistency) |
-| R5 | `idle` | the device is not in its session, and the record passes the gone barrier | remove |
+| R4 | `sdk/writing` | the writer is gone: its `hostBoot` differs from the current host boot, or its process group is empty and neither recorded identity matches a live process | reconcile the AVD files (below); if consistent, remove; if not, keep it (recover removes it and reports the inconsistency) |
+| R5 | `idle` | the directory is not running (barrier item 1, checked first, so no guest read is needed) | remove |
 
 R4 is safe because the lock is held: no process can have inherited the writer's
 lock section. File consistency: for `delete`, the AVD directory and its `.ini` are
 both absent or both present; for `create` and `replace`, both are present and
-parse. R5's barrier is item 1 alone (idle records have no launch), so an idle
-record whose emulator still runs another session is left for the operation's table.
+parse. An idle record whose directory still runs is left for the operation's table.
 
 ### Stop (S)
 
@@ -218,12 +223,19 @@ For a record whose device state is `ours` or `own-registered`: mark the record
 then run the held console `kill` on the record's serial, then the gone barrier. A
 failed barrier keeps the record `stopping`.
 
+### Process match
+
+A record without a launch that has a session **process-matches** when ADB lists the
+directory on the record's serial and that serial's emulator process equals
+`session.process`. It needs no guest read, so it works when the guest is hung or
+adbd is offline (the console still answers), and the microsecond start time makes it
+exact.
+
 ### Finish stopping (F)
 
 For a `stopping` record. If the record has a launch, use its device state: for
 `ours` or `own-registered`, run the held console `kill` again. If it has no launch,
-run the `kill` only when the device is in the record's session. Then the gone
-barrier. This lets a later operation finish a shutdown whose dispatch was
+run the `kill` only when it process-matches. Then the gone barrier. This lets a later operation finish a shutdown whose dispatch was
 interrupted, and never kills an emulator that took the serial since.
 
 ### Port allocation
@@ -317,7 +329,10 @@ Each candidate directory is classified:
 | none | not running | **boot** |
 
 Choice: with `--avd`, the single candidate's classification decides, and a blocked
-classification fails at once. Without `--avd`, blocked candidates are excluded; the
+classification or an error fails at once. Without `--avd`, blocked candidates and
+candidates whose own classification fails (for example `LEASE_BOOT_UNCONFIRMED` for
+a hung idle guest) are excluded with their codes; only a fleet-wide "cannot tell"
+(ADB or `ps` failed, or a listed emulator cannot be identified) fails the acquire; the
 first remaining candidate (in name order) classified **idle handoff** wins, else
 the first classified **boot**. If nothing is chosen, `--wait D` retries every 10
 seconds while any candidate is held, reserved or skipped, until `D` passes. It then
@@ -439,24 +454,24 @@ Then, for each record not skipped:
    step: a `lease` or `ordinary` record keeps its kind and fields; an `idle` record
    is replaced by an `ordinary/stopping` record with the same serial and session.
 3. If its device state is `ours` or `own-registered` (for a record without a
-   launch: the device is in its session): run the held console `kill`.
+   launch: it [process-matches](#process-match)): run the held console `kill`.
 4. Else if `own-unregistered`: re-verify immediately before signaling (the PID
    matches the recorded process identity, and the recorded process group still has
    members). If it matches, send SIGTERM to the process group, wait up to 20 s for
    the barrier, then send SIGKILL to the group if the identity still matches, and
    wait again. If it does not match, send nothing.
 5. `sdk/writing` (its writer is gone, so reconcile kept it only because its files
-   are inconsistent): delete the record and report the inconsistency in
-   `details.inconsistent`.
+   are inconsistent): delete the record and report the inconsistency in its
+   `records` entry (`inconsistent`).
 6. Delete the record if it passes the gone barrier with recover's waivers: item 3
    (containment) is waived, and item 2 is waived when the recorded PID no longer
-   matches its process identity (remaining group members are reported in
-   `details.groupMembers`, since the group ID may have been reused). Otherwise keep
+   matches its process identity (remaining group members are reported in its
+   `records` entry as `groupMembers`, since the group ID may have been reused). Otherwise keep
    it (`stopping`) and fail `LEASE_NOT_GONE`.
 
 Afterwards: if any record was skipped or kept, fail with the first skip or keep
 reason (`LEASE_CONFLICTING_RECORDS` listing the files when more than one record
-remains), with `details.records` listing each record's outcome.
+remains), with `details.records` in the same shape as the success data.
 
 Residual risk, documented in the CLI help: a recorded identity can match a reused
 PID only if the start time also matches to the microsecond.
