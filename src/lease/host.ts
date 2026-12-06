@@ -36,6 +36,8 @@ export interface LaunchRequest {
 export interface LaunchProgress {
   /** The helper reported its identity; persist it before permission is granted. */
   identified(identity: ProcessIdentity & { pgid: number }): void;
+  /** Persist `granted` (written and synced) before the permission byte is sent. */
+  granted(): void;
 }
 
 export type LaunchOutcome =
