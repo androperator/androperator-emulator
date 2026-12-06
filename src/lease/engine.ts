@@ -606,6 +606,139 @@ export class LeaseEngine {
     return { lease: ready.id, avd: ready.avd, serial: ready.serial, ...this.expiry(ready), launch: ready.launch ? { id: ready.launch.id, pid: ready.launch.pid, log: ready.launch.log } : null };
   }
 
+  // --- recover --------------------------------------------------------------
+
+  async recover(request: { avd: string }) {
+    type Entry = { kind: string; id: string; file: string; action: "stopped" | "discarded" | "removed" | "skipped" | "kept"; code: string | null; signaled: string[]; inconsistent: string | null; groupMembers: number[] };
+    return this.section(async (s, avds) => {
+      const avd = avds.find((a) => a.name === request.avd);
+      const path = avd?.path ?? s.fleet.records.find((r) => r.name === request.avd)?.record.path;
+      if (!path) fail("LEASE_NOT_FOUND", `No AVD or record named ${request.avd}`);
+      await this.reconcile(s, path);
+      const { records, corrupt } = s.of(path);
+      if (records.length + corrupt.length === 0) fail("LEASE_NOT_FOUND", `${request.avd} has no records`);
+      const entries: Entry[] = corrupt.map((c) => ({ kind: "corrupt", id: c.name, file: c.file, action: "skipped", code: "LEASE_CORRUPT_RECORD", signaled: [], inconsistent: null, groupMembers: [] }));
+      for (const original of records) {
+        const entry: Entry = { kind: original.record.kind, id: original.record.id, file: original.file, action: "kept", code: null, signaled: [], inconsistent: null, groupMembers: [] };
+        entries.push(entry);
+        const record = original.record;
+        if (record.kind === "lease" && s.staleReason(record) === null) { entry.action = "skipped"; entry.code = "LEASE_HELD"; continue; }
+        if (record.kind === "ordinary" && record.state === "booting" && Date.parse(record.deadline) > this.host.now()) { entry.action = "skipped"; entry.code = "LEASE_RESERVED"; continue; }
+        if (record.kind === "sdk") {
+          if (!(await s.sdkWriterGone(record))) { entry.action = "skipped"; entry.code = "LEASE_NOT_GONE"; continue; }
+          entry.inconsistent = `${record.operation} of ${record.name} left inconsistent AVD files`;
+          s.remove(original);
+          entry.action = "removed";
+          continue;
+        }
+        let state: DeviceState;
+        try {
+          state = await s.deviceState(record as Placed);
+        } catch (error) {
+          if (!isFailure(error, "LEASE_BOOT_UNCONFIRMED")) throw error;
+          state = "foreign";
+          const marked = s.markStopping(original);
+          state = await s.deviceState(marked.record as Placed);
+        }
+        if (state === "foreign" && s.find(record.id)?.record.state !== "stopping" && record.state !== "stopping") {
+          s.remove(s.find(record.id)!);
+          entry.action = "discarded";
+          continue;
+        }
+        let stored = s.find(record.id) ?? s.of(path).records.find((r) => r.record.kind === "ordinary" && r.record.state === "stopping" && (r.record as Placed).serial === (record as Placed).serial)!;
+        stored = s.markStopping(stored);
+        entry.id = stored.record.id;
+        entry.kind = stored.record.kind;
+        const current = stored.record as Placed;
+        const launch = "launch" in current ? (current.launch as Launch | null) : null;
+        const killable = launch ? state === "ours" || state === "own-registered" : await s.processMatches(current);
+        if (killable) {
+          await s.kill(current.serial);
+          entry.action = "stopped";
+        } else if (state === "own-unregistered" && launch) {
+          const leader = { pid: launch.pid!, startSec: launch.startSec!, startUsec: launch.startUsec! };
+          const verify = async () => (await s.identityMatches(leader)) && (await s.see.groupMembers(launch.pgid!)).length > 0;
+          if (await verify()) {
+            this.host.signalGroup(launch.pgid!, "SIGTERM");
+            entry.signaled.push("SIGTERM");
+            if (!(await s.gone(current, 20_000, { containment: true, leaderGone: true })) && (await verify())) {
+              this.host.signalGroup(launch.pgid!, "SIGKILL");
+              entry.signaled.push("SIGKILL");
+            }
+            entry.action = "stopped";
+          }
+        }
+        if (await s.gone(current, undefined, { containment: true, leaderGone: true })) {
+          if (launch && launch.hostBoot === (await s.see.hostBoot())) entry.groupMembers = await s.see.groupMembers(launch.pgid!);
+          s.remove(s.find(current.id)!);
+          if (entry.action === "kept") entry.action = "removed";
+        } else {
+          entry.action = "kept";
+          entry.code = "LEASE_NOT_GONE";
+        }
+      }
+      const problem = entries.find((e) => e.action === "skipped" || e.action === "kept");
+      if (problem) {
+        const remaining = s.of(path).records.length + s.of(path).corrupt.length;
+        const code = remaining > 1 ? "LEASE_CONFLICTING_RECORDS" : (problem.code as LeaseFailure["code"]);
+        fail(code, `lease recover could not clear every record of ${request.avd}`, { records: entries, files: s.of(path).records.map((r) => r.file), recover: code === "LEASE_NOT_GONE" });
+      }
+      return { avd: request.avd, recovered: true, records: entries };
+    }, { exempt: true });
+  }
+
+  // --- status and maintenance -----------------------------------------------
+
+  async status() {
+    return this.section(async (s, avds) => {
+      const byPath = new Map<string, AvdInfo[]>();
+      for (const avd of avds) byPath.set(avd.path, [...(byPath.get(avd.path) ?? []), avd]);
+      const holderOf = (stored: StoredRecord) => {
+        const r = stored.record;
+        return {
+          lease: r.id, kind: r.kind, recordState: r.state,
+          owner: r.kind === "lease" ? r.owner : null, purpose: r.kind === "lease" ? r.purpose : null,
+          expiresAt: r.kind === "lease" ? r.expiresAt : null,
+          expiresInSeconds: r.kind === "lease" ? Math.floor((Date.parse(r.expiresAt) - this.host.now()) / 1000) : null,
+          staleReason: s.staleReason(r), note: r.note, heldAs: r.avd,
+        };
+      };
+      const rows = [];
+      for (const avd of avds) {
+        const { records, corrupt } = s.of(avd.path);
+        const stored = records[0];
+        const r = stored?.record;
+        const listed = await s.see.listedFor(avd.path);
+        let state: string;
+        if (records.length + corrupt.length > 1 || corrupt.length) state = "corrupt";
+        else if (r?.state === "stopping") state = "stopping";
+        else if (r?.kind === "lease") state = s.staleReason(r) ? "stale" : "leased";
+        else if (r?.kind === "idle" && (await s.see.inSession(r.serial, r.path, r.session, s.records).catch(() => false))) state = "idle";
+        else if (r?.kind === "ordinary" || r?.kind === "sdk") state = "reserved";
+        else state = (await s.see.isRunning(avd.path, s.records)) ? "unleased-running" : "free";
+        rows.push({
+          name: avd.name, aliases: (byPath.get(avd.path) ?? []).filter((a) => a.name !== avd.name).map((a) => a.name),
+          api: avd.api, form: avd.form, playStore: avd.playStore,
+          serial: (r && "serial" in r ? r.serial : listed[0]?.serial) ?? null,
+          state, holder: stored ? holderOf(stored) : null, recordFile: stored?.file ?? corrupt[0]?.file ?? null,
+        });
+      }
+      const known = new Set(avds.map((a) => a.path));
+      const orphans = s.fleet.records.filter((r) => !known.has(r.record.path)).map((r) => ({ holder: holderOf(r), recordFile: r.file }));
+      return { root: this.deps.store.root, endpoint: this.host.endpoint.key, maintenance: this.deps.store.maintenance(), avds: rows, orphans };
+    }, { exempt: true });
+  }
+
+  async maintenance(action: "on" | "off" | "status", requireEmpty = false) {
+    return this.section(async (s) => {
+      if (action === "on") {
+        if (requireEmpty && (s.fleet.records.length || s.fleet.corrupt.length)) fail("LEASE_NOT_EMPTY", "Lease records exist", { files: [...s.fleet.records.map((r) => r.file), ...s.fleet.corrupt.map((c) => c.file)] });
+        this.deps.store.setMaintenance(true);
+      } else if (action === "off") this.deps.store.setMaintenance(false);
+      return { maintenance: this.deps.store.maintenance() };
+    }, { exempt: true });
+  }
+
   // Used by later operations.
   async deviceState(s: Section, stored: StoredRecord): Promise<DeviceState> {
     return s.deviceState(stored.record as Placed);
