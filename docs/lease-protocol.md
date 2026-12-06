@@ -111,9 +111,10 @@ Data: `{avd, recovered, signaled, record}` where `signaled` lists the signals se
 (`[]`, `["SIGTERM"]` or `["SIGTERM","SIGKILL"]`) and `record` is the removed record's
 kind and ID.
 
-### `lease maintenance on|off|status`
+### `lease maintenance on [--require-empty] | off | status`
 
-Data: `{maintenance: boolean}`.
+Data: `{maintenance: boolean}`. `--require-empty` refuses `LEASE_NOT_EMPTY` when any
+record exists, checked in the lock section that sets the switch.
 
 ### Guarded ordinary commands
 
@@ -121,11 +122,16 @@ These replace the current `start` and `stop`.
 
 | Command | Data |
 | --- | --- |
-| `start NAME --mode quick|cold|wipe [--window] [--audio] [--lease ID]` | `{avdName, serial, booted, started}`; `started` is false when the AVD was already running unleased. With `--lease`, it is `lease restart` and returns that data. |
+| `start NAME [--mode quick|cold|wipe] [--headless] [--lease ID]` | `{avdName, serial, booted, started}`. `--mode` defaults to `quick`; the default remains a window with audio, `--headless` adds `-no-window -no-audio` (as today). `started` is false when the AVD was already running unleased. With `--lease`, it is `lease restart` and returns that data. |
 | `stop --serial S [--lease ID]` | `{avdName, serial, stopped}`. With `--lease`, it is `lease release --stop`. |
 
 `create`, `delete` and `storage` keep their arguments and results; on supported
 Macs they run as guarded SDK mutations.
+
+**CLI breaking changes in 0.4.0:** `stop <name>` becomes `stop --serial S`;
+`start` on an AVD already running unleased succeeds with `started: false` instead of
+failing `EMULATOR_ALREADY_RUNNING`; `start` gains `--mode` (quick remains the
+default boot).
 
 ## Error codes
 
@@ -159,6 +165,8 @@ Existing codes are unchanged. New codes:
 | `LEASE_PORT_BUSY` | The requested or pinned port is not free. |
 | `LEASE_TARGET_CHANGED` | A pinned target no longer matches. |
 | `LEASE_OPTION_REFUSED` | An emulator option is not on the allowlist. |
+| `LEASE_CONFLICTING_RECORDS` | More than one record exists for the AVD's directory; `details.files` lists them; `lease recover --avd` resolves what it can. |
+| `LEASE_NOT_EMPTY` | `maintenance on --require-empty` found records. |
 
 ## ADB endpoint
 
@@ -186,8 +194,9 @@ writes) run under `lease-helper hold` as the package's **held device client**,
 `node dist/heldDeviceClient.js`, not the `adb` binary. The client:
 
 - speaks the ADB smart-socket protocol directly to the record's endpoint
-  (`host:transport:<serial>`, then `shell:<command>`), and fails if the server is
-  not listening. It never starts an ADB server, so no long-lived daemon can inherit
+  (`host:transport:<serial>`, then the shell protocol service `shell,v2,raw:<command>`,
+  whose packets carry stdout, stderr and the exit status), and fails if the server is
+  not listening or the device does not support the shell protocol. It never starts an ADB server, so no long-lived daemon can inherit
   the lock.
 - speaks the emulator console protocol directly to `127.0.0.1:<console port>`,
   authenticating with `~/.emulator_console_auth_token`, for `kill` and
@@ -212,17 +221,21 @@ exposes `--window`, `--audio` and `--mode`; the library takes the allowlist.
 ## Containment allowlist
 
 Automatic cleanup of a launch that never registered requires its launcher and QEMU
-fingerprints to be on the allowlist shipped in `dist/containment-allowlist.json`:
+fingerprints **and its exact launch options** (the full option list after `-avd` and
+`-port`, in order) to match an entry in `dist/containment-allowlist.json`:
 
 ```json
 { "version": 1, "entries": [ { "arch": "arm64", "emulatorVersion": "37.2.13.0",
   "launcherSha256": "…", "qemuSha256": "…",
-  "launchOptions": ["-no-window", "-no-audio", "-no-snapshot", "-crash-report-mode", "disabled"] } ] }
+  "launchOptions": ["-no-snapshot", "-crash-report-mode", "disabled", "-no-window", "-no-audio"] } ] }
 ```
 
 An entry is added only after `scripts/containment-check.mjs` reports `contained:
-true` for that pair with the package's managed launch options. A launch whose
-fingerprints or options are not covered stays blocking until `lease recover`.
+true` for that pair with exactly those options. Phase 1's evidence used
+`-no-boot-anim -read-only` and so covers no managed option list; entries are gathered
+in phase 2 for the managed lists (lease starts, and each ordinary mode with and
+without `--headless`). A launch whose fingerprints or options are not covered stays
+blocking until `lease recover`. Registered launches do not need the allowlist.
 
 ## Library API (0.4.0)
 
@@ -238,8 +251,14 @@ Additions, all asynchronous and all refusing with the codes above:
 | `pinTarget(config, {handle} | {lease} | {serial})` | issues a pinned target only when registration matches the handle's generation (or the lease is `ready`, or the serial's AVD has no record) under the lock; refuses `LEASE_TARGET_CHANGED` otherwise |
 | `writeDeviceSetting(config, target, {namespace, key, value})` | guarded settings write through the held device client |
 
+Guarded SDK mutations keep their names: `createAvd(config, options)` and
+`deleteAvd(config, name)` keep their signatures; `setAvdDataPartitionSize` becomes
+`setAvdDataPartitionSize(config, name, size)` so it can reach the helper, root and
+endpoint.
+
 **Breaking changes in 0.4.0, every platform:** `startAvd(config, name, extraArgs)`
-is removed; use `startEmulator` with a mode and allowlisted options. The
+is removed; use `startEmulator` with a mode and allowlisted options;
+`setAvdDataPartitionSize` takes `config` first. The
 unrestricted SDK dispatcher `runAndroidSdkTool` is no longer exported; the public
 SDK surface keeps read-only operations. `stopAvd(config, name)` is replaced by
 `stopEmulator(config, {serial})`. A packed-library check proves that raw launch,
