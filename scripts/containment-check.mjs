@@ -15,6 +15,8 @@
 // Limits: the process table is sampled every 250 ms, and a process is attributed to the
 // launch only by ancestry or, once reparented, by an executable under $SDK/emulator. A
 // short-lived process that leaves the group from outside that directory can go unseen.
+// Another emulator started on this host during the run is counted as a violation and a
+// survivor (a false "not contained"), so run it while no one else is launching emulators.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -35,6 +37,7 @@ const launcher = join(sdk, 'emulator', 'emulator');
 const adb = join(sdk, 'platform-tools', 'adb');
 const helper = resolve('build', 'lease-helper');
 const extraArgs = process.argv.flatMap((argument, index) => (process.argv[index - 1] === '--emulator-arg' ? [argument] : []));
+const launchArgv = [launcher, '-avd', avd, '-port', String(port), '-no-window', '-no-audio', '-no-snapshot', '-no-boot-anim', '-read-only', ...extraArgs];
 const serial = `emulator-${port}`;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
@@ -60,7 +63,7 @@ let pgid;
 try {
   const locked = await runLock(helper, fd, 1000).done;
   assert(locked.output?.ok === true, 'could not take the test lock');
-  const launch = startHandoff(helper, 'launch', fd, [launcher, '-avd', avd, '-port', String(port), '-no-window', '-no-audio', '-no-snapshot', '-no-boot-anim', '-read-only', ...extraArgs], { programStdout: 'ignore' });
+  const launch = startHandoff(helper, 'launch', fd, launchArgv, { programStdout: 'ignore' });
   closeSync(fd);
   const report = await launch.report.next();
   assert(report?.ok === true, `launch report ${JSON.stringify(report)}`);
@@ -115,7 +118,7 @@ try {
     serial,
     arch: process.arch,
     macos: execFileSync('sw_vers', ['-productVersion'], { encoding: 'utf8' }).trim(),
-    launchOptions: extraArgs,
+    launchArgv,
     emulatorVersion: execFileSync(launcher, ['-version'], { encoding: 'utf8' }).split('\n')[0].trim(),
     launcher: { path: launcher, sha256: sha256(launcher) },
     qemu: qemu ? { path: qemu.comm, sha256: sha256(qemu.comm) } : null,

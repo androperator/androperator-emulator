@@ -544,10 +544,12 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       assert.equal(await lockFree(), false);
       resume(child.pid);
       await waitFor(() => spawnSync("ps", ["-o", "comm=", "-p", String(child.pid)], { encoding: "utf8" }).stdout.includes("sleep"), "exec");
+      // The helper parent also holds the lock; remove it so only the program can.
+      process.kill(helper.pid, "SIGKILL");
+      await waitGone(helper.pid);
       assert.equal(await lockFree(), false, "the program inherits the lock");
       process.kill(child.pid, "SIGKILL");
       await waitGone(child.pid);
-      await waitGone(helper.pid);
       assert.equal(await lockFree(), true);
     });
 
