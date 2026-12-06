@@ -192,7 +192,9 @@ export class Observation {
     if (!(await this.listedFor(record.path)).some((entry) => entry.serial === record.serial)) return false;
     try {
       const process = await this.emulatorProcess(record.serial, record.path, records);
-      return process.pgid === launch!.pgid;
+      if (process.pgid !== launch!.pgid) return false;
+      const info = await this.info(process.pid);
+      return info !== null && info !== "uninspectable" && info.path === launch!.qemu.path;
     } catch {
       return false;
     }

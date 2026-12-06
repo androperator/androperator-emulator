@@ -107,9 +107,6 @@ export class Section {
   async noteRegistered(record: Placed): Promise<void> {
     const launch = (record as { launch?: Launch | null }).launch;
     if (!launch || launch.registered) return;
-    const process = await this.see.emulatorProcess(record.serial, record.path, this.records);
-    const info = await this.see.info(process.pid);
-    if (info === null || info === "uninspectable" || info.path !== launch.qemu.path) return;
     const stored = this.find(record.id);
     if (!stored) return;
     const next = structuredClone(stored.record) as Placed & { launch: Launch };
@@ -201,7 +198,7 @@ export class Section {
   }
 
   /** F: finish a stopping record. Returns whether the barrier passed. */
-  async finishStopping(stored: StoredRecord): Promise<boolean> {
+  async finishStopping(stored: StoredRecord, boundMs = BARRIER_MS): Promise<boolean> {
     const record = stored.record as Placed;
     const launch = "launch" in record ? (record.launch as Launch | null) : null;
     let kill = false;
@@ -218,7 +215,7 @@ export class Section {
       kill = await this.processMatches(record);
     }
     if (kill) await this.kill(record.serial);
-    return this.gone(record);
+    return this.gone(record, boundMs);
   }
 
   /** A record without a launch whose serial's emulator process is its session's process. No guest read. */
@@ -259,7 +256,8 @@ export class Section {
       if (record.kind === "ordinary" && (record.state === "booting" || record.state === "failed")) {
         if (await this.see.ownLaunchRegistered(record, this.records) || await this.goneOnce(record)) this.remove(stored);
       } else if (record.kind === "ordinary" && record.state === "stopping") {
-        if (await this.finishStopping(stored)) this.remove(stored);
+        // Reconcile checks the barrier once, without waiting under the lock.
+        if (await this.finishStopping(stored, 0)) this.remove(this.find(record.id) ?? stored);
       } else if (record.kind === "sdk") {
         if (await this.sdkWriterGone(record) && await sdkFilesConsistent(record)) this.remove(stored);
       } else if (record.kind === "idle") {

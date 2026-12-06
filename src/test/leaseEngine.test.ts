@@ -484,6 +484,53 @@ describe("registration and hung emulators", () => {
   });
 });
 
+describe("round 6", () => {
+  test("reconcile never waits for the barrier under the lock", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("Other");
+    const emulator = host.runEmulator("Pixel", 5562);
+    emulator.survivesKill = true;
+    await rejects(engine.stopOrdinary({ serial: "emulator-5562" }), "LEASE_NOT_GONE");
+    const start = host.now();
+    assert.equal((await acquire({ api: 35 })).avd, "Other");
+    assert.ok(host.now() - start < 30_000, `waited ${host.now() - start} ms`);
+  });
+
+  test("an emulator not running the predicted QEMU binary is never taken as our registration", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { bootAfterMs: null };
+    const pending = acquire({ avd: "Pixel", bootTimeoutSeconds: 30 });
+    // Swap the serving process's executable before it registers: not our launch's QEMU.
+    host.at(1_000, () => { const e = host.emulator("emulator-5554")!; e.process.path = "/other/qemu"; });
+    await rejects(pending, "EMULATOR_BOOT_TIMEOUT");
+    assert.equal(record("Pixel").state, "failed");
+    assert.equal(host.kills.length, 0);
+  });
+
+  test("restart of a launch that never registered marks it failed so recover can act", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.stopEmulator(host.emulator(first.serial)!);
+    const saved = record("Pixel") as Record<string, any>;
+    const launcher = host.spawnProcess("/sdk/emulator/emulator -avd Pixel", "/sdk/emulator/emulator");
+    Object.assign(saved.launch, { pid: launcher.pid, pgid: launcher.pgid, startSec: launcher.startSec, startUsec: launcher.startUsec, registered: false });
+    writeFileSync(join(root, "leases", "Pixel.json"), JSON.stringify(saved));
+    await rejects(engine.restart({ lease: first.lease }), "LEASE_NOT_GONE");
+    assert.equal(record("Pixel").state, "failed");
+    assert.equal((await engine.recover({ avd: "Pixel" })).recovered, true);
+  });
+
+  test("recover succeeds when reconcile already cleared the records", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    await engine.release({ lease: first.lease });
+    host.stopEmulator(host.emulator(first.serial)!);
+    const result = await engine.recover({ avd: "Pixel" });
+    assert.deepEqual(result.records.map((r) => r.action), ["removed"]);
+    await rejects(engine.recover({ avd: "Pixel" }), "LEASE_NOT_FOUND");
+  });
+});
+
 describe("maintenance and conflicts", () => {
   test("maintenance blocks new leases but lets holders check and release", async () => {
     host.addAvd("Pixel");

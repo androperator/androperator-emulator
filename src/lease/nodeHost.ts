@@ -219,7 +219,9 @@ export class NodeHost implements LeaseHost {
   binaries(options: string[]): Binaries {
     const launcher = realpathSync(this.options.emulatorPath);
     const qemuDir = join(dirname(launcher), "qemu", "darwin-aarch64");
-    return { launcher, qemu: join(qemuDir, options.includes("-no-window") ? "qemu-system-aarch64-headless" : "qemu-system-aarch64") };
+    const qemu = join(qemuDir, options.includes("-no-window") ? "qemu-system-aarch64-headless" : "qemu-system-aarch64");
+    // Stored as a realpath so it compares equal to procinfo's executable path.
+    return { launcher, qemu: existsSync(qemu) ? realpathSync(qemu) : qemu };
   }
 
   sha256(path: string): Promise<string> {

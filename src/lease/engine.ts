@@ -320,9 +320,6 @@ export class LeaseEngine {
       if (!record || record.launch?.id !== launchId) fail("LEASE_NOT_FOUND", "The record was replaced during the boot", { record: id });
       if (record.launch.registered) return true;
       if (!(await s.see.ownLaunchRegistered(record, s.records))) return false;
-      const process = await s.see.emulatorProcess(record.serial, record.path, s.records);
-      const info = await s.see.info(process.pid);
-      if (info === null || info === "uninspectable" || info.path !== record.launch.qemu.path) return false;
       const next = structuredClone(record);
       next.launch!.registered = true;
       s.write(next);
@@ -580,7 +577,8 @@ export class LeaseEngine {
         } else if (state === "ours" || state === "own-registered") {
           if (!(await s.stop(stored, state))) notGone();
         } else if (state === "own-unregistered") {
-          fail("LEASE_NOT_GONE", `${record.avd}'s launch never registered; run lease recover`, { lease: record.id, recover: true });
+          s.write({ ...(s.find(record.id)!.record as LeaseRecord), state: "failed", note: "launch never registered" } as LeaseFileRecord);
+          return fail("LEASE_NOT_GONE", `${record.avd}'s launch never registered; run lease recover`, { lease: record.id, recover: true });
         } else if (state === "foreign") {
           fail("LEASE_WRONG_DEVICE", `${record.avd} now runs another emulator; leaving it alone`, { lease: record.id });
         } else if (!(await s.gone(record))) notGone();
@@ -618,11 +616,13 @@ export class LeaseEngine {
       const avd = avds.find((a) => a.name === request.avd);
       const path = avd?.path ?? s.fleet.records.find((r) => r.name === request.avd)?.record.path;
       if (!path) fail("LEASE_NOT_FOUND", `No AVD or record named ${request.avd}`);
+      const before = s.of(path);
+      if (before.records.length + before.corrupt.length === 0) fail("LEASE_NOT_FOUND", `${request.avd} has no records`);
       // When the host cannot tell, recover still acts on exact recorded identities.
       await this.reconcile(s, path).catch((error) => { if (!isFailure(error, "ADB_QUERY_FAILED")) throw error; });
       const { records, corrupt } = s.of(path);
-      if (records.length + corrupt.length === 0) fail("LEASE_NOT_FOUND", `${request.avd} has no records`);
-      const entries: Entry[] = corrupt.map((c) => ({ kind: "corrupt", id: c.name, file: c.file, action: "skipped", code: "LEASE_CORRUPT_RECORD", signaled: [], inconsistent: null, groupMembers: [] }));
+      const reconciled: Entry[] = before.records.filter((b) => !s.find(b.record.id)).map((b) => ({ kind: b.record.kind, id: b.record.id, file: b.file, action: "removed", code: null, signaled: [], inconsistent: null, groupMembers: [] }));
+      const entries: Entry[] = [...reconciled, ...corrupt.map((c) => ({ kind: "corrupt", id: c.name, file: c.file, action: "skipped" as const, code: "LEASE_CORRUPT_RECORD", signaled: [], inconsistent: null, groupMembers: [] }))];
       for (const original of records) {
         const entry: Entry = { kind: original.record.kind, id: original.record.id, file: original.file, action: "kept", code: null, signaled: [], inconsistent: null, groupMembers: [] };
         entries.push(entry);
@@ -641,6 +641,12 @@ export class LeaseEngine {
           state = await s.deviceState(record as Placed);
         } catch (error) {
           if (!isFailure(error)) throw error;
+          const ownLaunch = "launch" in record ? (record.launch as Launch | null) : null;
+          if (isFailure(error, "ADB_QUERY_FAILED") && !(await s.see.ownLaunchAlive(ownLaunch))) {
+            entry.action = "kept";
+            entry.code = "ADB_QUERY_FAILED";
+            continue;
+          }
           const marked = s.markStopping(original);
           try { state = await s.deviceState(marked.record as Placed); } catch (again) { if (!isFailure(again)) throw again; state = "cannot-tell"; }
         }

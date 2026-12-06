@@ -26,7 +26,7 @@ function readIni(path: string): Record<string, string> {
 
 export function formFor(device: string | undefined, sysdir: string): AvdInfo["form"] {
   const text = `${device ?? ""} ${sysdir}`.toLowerCase();
-  const words = new Set(text.split(/[^a-z0-9]+/));
+  const words = new Set(text.split(/[^a-z0-9_]+/)); // Keeps nexus_9 whole (the Python split never matched it).
   if (text.includes("wear")) return "wear";
   if (words.has("tv") || text.includes("android-tv") || text.includes("google-tv")) return "tv";
   if (text.includes("automotive")) return "auto";
@@ -63,3 +63,20 @@ export function discoverAvds(home: string = leaseAvdHome()): AvdInfo[] {
   }
   return avds;
 }
+
+/**
+ * Reconcile's file check for a finished SDK writer (docs/lease-states.md, R4): a delete
+ * leaves the AVD's directory and `.ini` both absent or both present; a create or
+ * replace leaves both present and parseable.
+ */
+export function sdkFilesConsistent(record: { operation: "create" | "replace" | "delete"; name: string }, home: string = leaseAvdHome()): boolean {
+  const ini = join(home, `${record.name}.ini`);
+  const pointer = readIni(ini);
+  const iniPresent = Object.keys(pointer).length > 0 || isFile(ini);
+  const dir = pointer.path ? pointer.path : join(home, `${record.name}.avd`);
+  const dirPresent = isDir(dir);
+  if (record.operation === "delete") return iniPresent === dirPresent;
+  return iniPresent && dirPresent && Object.keys(pointer).length > 0 && Object.keys(readIni(join(dir, "config.ini"))).length > 0;
+}
+
+const isFile = (path: string) => { try { return statSync(path).isFile(); } catch { return false; } };
