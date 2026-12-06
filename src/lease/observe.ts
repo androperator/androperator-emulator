@@ -8,6 +8,8 @@ export type Running = "running" | "not-running";
 
 export interface Listed {
   serial: string;
+  /** ADB's state: `device`, or a transient one such as `offline` while it starts or stops. */
+  state: string;
   /** The directory `avd name` resolved to, or null for an AVD this host does not define. */
   path: string | null;
   name: string;
@@ -50,16 +52,14 @@ export class Observation {
     const listed: Listed[] = [];
     for (const device of devices) {
       if (!device.serial.startsWith("emulator-")) continue;
-      if (device.state !== "device") {
-        cannotTell(`${device.serial} is ${device.state}; retry shortly`, { serial: device.serial, state: device.state });
-      }
+      // An offline emulator is still identified through its console.
       let name: string;
       try {
         name = await this.host.avdName(device.serial);
       } catch (error) {
         cannotTell(`Could not identify the AVD running as ${device.serial}: ${(error as Error).message}`, { serial: device.serial });
       }
-      listed.push({ serial: device.serial, name, path: await this.host.resolveAvd(name) });
+      listed.push({ serial: device.serial, state: device.state, name, path: await this.host.resolveAvd(name) });
     }
     this.listed = listed;
     return listed;
@@ -108,12 +108,13 @@ export class Observation {
     return new Set([...this.aliases(path), ...records.filter((r) => r.path === path).map((r) => r.avd)]);
   }
 
+  /** Emulators ADB lists for this directory in the `device` state. */
   async listedFor(path: string): Promise<Listed[]> {
-    return (await this.adb()).filter((entry) => entry.path === path);
+    return (await this.adb()).filter((entry) => entry.path === path && entry.state === "device");
   }
 
   async isRunning(path: string, records: LeaseFileRecord[]): Promise<boolean> {
-    if ((await this.listedFor(path)).length > 0) return true;
+    if ((await this.adb()).some((entry) => entry.path === path)) return true;
     const names = this.namesFor(path, records);
     return (await this.ps()).some((entry) => Observation.avdArgs(entry.args).some((name) => names.has(name)));
   }

@@ -26,6 +26,8 @@ export interface FakeEmulator {
   marker: string | null;
   survivesKill: boolean;
   settings: Record<string, string>;
+  offline?: boolean;
+  consoleDead?: boolean;
 }
 
 export interface LaunchScript {
@@ -54,6 +56,8 @@ export class FakeLeaseHost implements LeaseHost {
   nextLaunch: LaunchScript = {};
   adbFails = false;
   psFails = false;
+  /** After a console kill, the emulator lingers offline with a dead console for this long. */
+  killLingerMs = 0;
   existingPaths = new Set<string>();
   private pid = 1000;
   private hex = 0;
@@ -124,7 +128,13 @@ export class FakeLeaseHost implements LeaseHost {
       heldConsoleKill: async (serial) => {
         this.kills.push(serial);
         const emulator = this.emulator(serial);
-        if (emulator && !emulator.survivesKill) this.stopEmulator(emulator);
+        if (emulator && !emulator.survivesKill) {
+          if (this.killLingerMs > 0) {
+            emulator.offline = true;
+            emulator.consoleDead = true;
+            this.at(this.killLingerMs, () => this.stopEmulator(emulator));
+          } else this.stopEmulator(emulator);
+        }
         return { ok: true, stdout: "", exitCode: 0 };
       },
       heldShell: async (serial, command) => {
@@ -163,12 +173,12 @@ export class FakeLeaseHost implements LeaseHost {
 
   async adbDevices(): Promise<AdbDevice[]> {
     if (this.adbFails) throw new Error("adb server unavailable");
-    return this.emulators.filter((e) => e.listed).map((e) => ({ serial: e.serial, state: "device" }));
+    return this.emulators.filter((e) => e.listed).map((e) => ({ serial: e.serial, state: e.offline ? "offline" : "device" }));
   }
 
   async avdName(serial: string): Promise<string> {
     const emulator = this.emulator(serial);
-    if (!emulator?.listed) throw new Error("no such emulator");
+    if (!emulator?.listed || emulator.consoleDead) throw new Error("read ECONNRESET");
     return emulator.avd;
   }
 

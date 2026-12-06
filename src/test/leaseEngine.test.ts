@@ -236,6 +236,22 @@ describe("release and handoff", () => {
     assert.deepEqual(host.kills, [first.serial]);
   });
 
+  test("an emulator that lingers offline after the kill passes the barrier once it exits", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.killLingerMs = 5_000;
+    assert.equal((await engine.release({ lease: first.lease, stop: true })).stopped, true);
+    assert.equal(records().length, 0);
+  });
+
+  test("an offline emulator is identified through its console and still counts as running", async () => {
+    host.addAvd("Pixel");
+    host.runEmulator("Pixel", 5556).offline = true;
+    const error = await rejects(acquire({ avd: "Pixel" }), "LEASE_RUNNING_UNLEASED");
+    assert.equal((error.details as Record<string, unknown>).retryable, true);
+    assert.equal(host.launches.length, 0);
+  });
+
   test("an idle record does not hand out a different boot", async () => {
     host.addAvd("Pixel");
     const first = await acquire({ avd: "Pixel" });

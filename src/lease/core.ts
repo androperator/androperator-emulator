@@ -139,7 +139,12 @@ export class Section {
   async gone(record: LeaseFileRecord, boundMs = BARRIER_MS, waivers: { containment?: boolean; leaderGone?: boolean } = {}): Promise<boolean> {
     const end = this.host.now() + boundMs;
     for (;;) {
-      if (await this.goneOnce(record, waivers)) return true;
+      // "Cannot tell" while an emulator shuts down (its console closing) is not gone yet.
+      try {
+        if (await this.goneOnce(record, waivers)) return true;
+      } catch (error) {
+        if (!isFailure(error, "ADB_QUERY_FAILED")) throw error;
+      }
       if (this.host.now() >= end) return false;
       await this.host.sleep(1_000);
     }
