@@ -77,6 +77,9 @@ export class Section {
   async deviceState(record: Placed): Promise<DeviceState> {
     const records = this.records;
     const launch = "launch" in record ? (record.launch as Launch | null) : null;
+    // Fleet-wide reads fail as "cannot tell" (ADB_QUERY_FAILED), not as an unconfirmed boot.
+    await this.see.adb();
+    await this.see.ps();
     if (record.session) {
       try {
         if (await this.see.inSession(record.serial, record.path, record.session, records)) return "ours";
@@ -88,8 +91,9 @@ export class Section {
       }
     }
     const placed = { ...record, launch } as Placed & { launch: Launch | null };
-    if ((record.session === null || record.state === "stopping") && (await this.see.ownLaunchRegistered(placed, records))) return "own-registered";
-    if (await this.see.ownLaunchAlive(launch)) {
+    const registeredNow = await this.see.ownLaunchRegistered(placed, records);
+    if ((record.session === null || record.state === "stopping") && registeredNow) return "own-registered";
+    if (!registeredNow && (await this.see.ownLaunchAlive(launch))) {
       if (launch!.registered) fail("ADB_QUERY_FAILED", `The emulator for ${record.avd} is registered but not listed right now; retry`, { serial: record.serial });
       return "own-unregistered";
     }

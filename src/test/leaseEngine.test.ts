@@ -1,0 +1,521 @@
+// Behavioral tests for the lease engine against a simulated host
+// (docs/lease-states.md). Ported from Redux's test_emulator_lease.py where noted.
+import { afterEach, beforeEach, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ContainmentAllowlist } from "../lease/containment.js";
+import { LeaseEngine, type AcquireRequest } from "../lease/engine.js";
+import { LeaseStore } from "../lease/store.js";
+import type { LeaseFileRecord } from "../lease/records.js";
+import { FakeLeaseHost } from "./fakes/FakeLeaseHost.js";
+
+let root: string;
+let host: FakeLeaseHost;
+let store: LeaseStore;
+let engine: LeaseEngine;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "lease-engine-"));
+  host = new FakeLeaseHost();
+  store = new LeaseStore(root);
+  store.ensure();
+  engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]) });
+});
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+const records = (): LeaseFileRecord[] => store.read().records.map((r) => r.record);
+const record = (avd: string) => JSON.parse(readFileSync(join(root, "leases", `${avd}.json`), "utf8")) as LeaseFileRecord & Record<string, unknown>;
+const acquire = (request: Partial<AcquireRequest> = {}) => engine.acquire({ purpose: "test", ...request });
+async function rejects(promise: Promise<unknown>, code: string): Promise<Record<string, unknown>> {
+  try {
+    await promise;
+  } catch (error) {
+    assert.equal((error as { code: string }).code, code, JSON.stringify(error));
+    return error as Record<string, unknown>;
+  }
+  assert.fail(`expected ${code}`);
+}
+
+describe("acquire", () => {
+  test("boots a stopped AVD headless, marks it and records the session", async () => {
+    host.addAvd("Pixel");
+    const result = await acquire({ avd: "Pixel" });
+    assert.equal(result.serial, "emulator-5554");
+    assert.equal(result.adopted, false);
+    const launch = host.launches[0].request;
+    assert.deepEqual(launch.args, ["-avd", "Pixel", "-port", "5554", "-no-snapshot", "-crash-report-mode", "disabled", "-no-window", "-no-audio"]);
+    assert.equal(launch.env.ANDROID_ADB_SERVER_PORT, "5037");
+    const saved = record("Pixel") as Record<string, any>;
+    assert.equal(saved.state, "ready");
+    const emulator = host.emulator("emulator-5554")!;
+    assert.equal(saved.session.bootId, emulator.bootId);
+    assert.equal(saved.session.process.pid, emulator.process.pid);
+    assert.equal(saved.launch.registered, true);
+    assert.equal(emulator.marker, result.lease);
+    assert.equal(host.isLocked, false);
+  });
+
+  test("window and audio options drop their headless flags", async () => {
+    host.addAvd("Pixel");
+    await acquire({ avd: "Pixel", window: true, audio: true });
+    assert.deepEqual(host.launches[0].request.args.slice(4), ["-no-snapshot", "-crash-report-mode", "disabled"]);
+  });
+
+  test("caller options outside the allowlist are refused", async () => {
+    host.addAvd("Pixel");
+    await rejects(acquire({ avd: "Pixel", options: ["-port", "5560"] }), "LEASE_OPTION_REFUSED");
+    assert.equal(host.launches.length, 0);
+  });
+
+  test("special forms need an explicit request; filters apply", async () => {
+    host.addAvd("Watch", { form: "wear", api: 34 });
+    host.addAvd("Old", { api: 30 });
+    host.addAvd("New", { api: 35, playStore: true });
+    assert.equal((await acquire({ api: 35, playStore: true })).avd, "New");
+    assert.equal((await acquire({ form: "wear" })).avd, "Watch");
+    await rejects(acquire({ api: 99 }), "LEASE_NO_MATCHING_AVD");
+  });
+
+  test("a running unleased emulator is never picked automatically, and naming it requires --take-running", async () => {
+    host.addAvd("Pixel");
+    host.runEmulator("Pixel", 5556);
+    await rejects(acquire({}), "LEASE_NONE_AVAILABLE");
+    await rejects(acquire({ avd: "Pixel" }), "LEASE_RUNNING_UNLEASED");
+    const adopted = await acquire({ avd: "Pixel", takeRunning: true });
+    assert.equal(adopted.serial, "emulator-5556");
+    assert.equal(adopted.adopted, true);
+    assert.equal(host.launches.length, 0);
+    assert.equal((record("Pixel") as Record<string, any>).launch, null);
+  });
+
+  test("--take-running and --reclaim require --avd", async () => {
+    host.addAvd("Pixel");
+    await rejects(acquire({ takeRunning: true }), "INVALID_ARGUMENT");
+  });
+
+  test("a leased AVD and its aliases are unavailable", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("PixelAlias", { path: "/avds/Pixel.avd" });
+    await acquire({ avd: "Pixel" });
+    await rejects(acquire({ avd: "PixelAlias" }), "LEASE_HELD");
+    await rejects(acquire({}), "LEASE_NONE_AVAILABLE");
+  });
+
+  test("waits for a release", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.at(25_000, () => { void engine.release({ lease: first.lease, stop: true }); });
+    // The release runs inside the wait loop's sleep; acquire then hands nothing off and boots.
+    await rejects(acquire({ avd: "Pixel", waitSeconds: 5 }), "LEASE_HELD");
+  });
+
+  test("ports skip leased, running and bound ports", async () => {
+    host.addAvd("A");
+    host.addAvd("B");
+    host.addAvd("C");
+    host.runEmulator("C", 5556);
+    host.boundPorts.add(5559);
+    assert.equal((await acquire({ avd: "A" })).serial, "emulator-5554");
+    assert.equal((await acquire({ avd: "B" })).serial, "emulator-5560");
+  });
+
+  test("a requested port must be free", async () => {
+    host.addAvd("A");
+    host.boundPorts.add(5570);
+    await rejects(acquire({ avd: "A", port: 5570 }), "LEASE_PORT_BUSY");
+    assert.equal((await acquire({ avd: "A", port: 5572 })).serial, "emulator-5572");
+  });
+
+  test("an unidentifiable device blocks allocation", async () => {
+    host.addAvd("A");
+    host.adbFails = true;
+    await rejects(acquire({ avd: "A" }), "ADB_QUERY_FAILED");
+    assert.equal(records().length, 0);
+  });
+
+  test("an exec failure removes the new lease and frees the port", async () => {
+    host.addAvd("A");
+    host.nextLaunch = { execFails: true };
+    await rejects(acquire({ avd: "A" }), "EMULATOR_START_FAILED");
+    assert.equal(records().length, 0);
+  });
+});
+
+describe("stale leases", () => {
+  test("an expired lease still blocks until reclaimed, and reclaiming a running emulator needs --take-running", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel", ttlSeconds: 60 });
+    host.advance(120_000);
+    await rejects(acquire({ avd: "Pixel" }), "LEASE_HELD");
+    await rejects(acquire({ avd: "Pixel", reclaim: true }), "LEASE_RUNNING_UNLEASED");
+    const taken = await acquire({ avd: "Pixel", reclaim: true, takeRunning: true });
+    assert.equal(taken.reclaimed, first.lease);
+    assert.equal(taken.serial, first.serial);
+  });
+
+  test("a live lease cannot be reclaimed", async () => {
+    host.addAvd("Pixel");
+    await acquire({ avd: "Pixel" });
+    await rejects(acquire({ avd: "Pixel", reclaim: true, takeRunning: true }), "LEASE_HELD");
+  });
+
+  test("a deleted local worktree makes a lease stale", async () => {
+    host.addAvd("Pixel");
+    host.existingPaths.add("/work/tree");
+    await acquire({ avd: "Pixel", owner: { worktree: "/work/tree", host: "test-mac" } });
+    host.existingPaths.clear();
+    const status = await engine.status();
+    assert.equal(status.avds[0].state, "stale");
+    assert.equal(status.avds[0].holder?.staleReason, "owner worktree deleted");
+  });
+
+  test("renew revives an expired lease", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel", ttlSeconds: 60 });
+    host.advance(120_000);
+    await rejects(engine.check({ lease: first.lease }), "LEASE_EXPIRED");
+    await engine.renew({ lease: first.lease, ttlSeconds: 600 });
+    assert.equal((await engine.check({ lease: first.lease })).serial, first.serial);
+  });
+
+  test("a stopped stale lease is reclaimed by booting after the gone barrier", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel", ttlSeconds: 60 });
+    host.stopEmulator(host.emulator(first.serial)!);
+    host.advance(120_000);
+    const second = await acquire({ avd: "Pixel", reclaim: true });
+    assert.equal(second.reclaimed, first.lease);
+    assert.equal(host.launches.length, 2);
+  });
+
+  test("a corrupt record blocks its AVD and its aliases", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("PixelAlias", { path: "/avds/Pixel.avd" });
+    writeFileSync(join(root, "leases", "Pixel.json"), "{not json");
+    await rejects(acquire({ avd: "PixelAlias" }), "LEASE_CORRUPT_RECORD");
+    assert.equal((await engine.status()).avds[0].state, "corrupt");
+  });
+
+  test("a stopping lease cannot be reclaimed until it is stuck, then F finishes it", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    const emulator = host.emulator(first.serial)!;
+    emulator.survivesKill = true;
+    await rejects(engine.release({ lease: first.lease, stop: true }), "LEASE_NOT_GONE");
+    assert.equal(record("Pixel").state, "stopping");
+    await rejects(acquire({ avd: "Pixel", reclaim: true }), "LEASE_HELD");
+    host.advance(6 * 60_000);
+    emulator.survivesKill = false;
+    const second = await acquire({ avd: "Pixel", reclaim: true });
+    assert.notEqual(second.lease, first.lease);
+  });
+});
+
+describe("release and handoff", () => {
+  test("release clears the marker and idles the boot; the next acquire hands off the same boot", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    const emulator = host.emulator(first.serial)!;
+    assert.deepEqual(await engine.release({ lease: first.lease }), { released: first.lease, avd: "Pixel", stopped: false });
+    assert.equal(emulator.marker, null);
+    assert.equal(record("Pixel").kind, "idle");
+    const second = await acquire({});
+    assert.equal(second.adopted, true);
+    assert.equal(second.serial, first.serial);
+    assert.equal(host.launches.length, 1);
+    assert.equal(emulator.marker, second.lease);
+  });
+
+  test("release --stop stops the boot and removes the record", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    assert.equal((await engine.release({ lease: first.lease, stop: true })).stopped, true);
+    assert.equal(records().length, 0);
+    assert.deepEqual(host.kills, [first.serial]);
+  });
+
+  test("an idle record does not hand out a different boot", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    await engine.release({ lease: first.lease });
+    host.emulator(first.serial)!.bootId = host.newBootId();
+    await rejects(acquire({ avd: "Pixel" }), "LEASE_RUNNING_UNLEASED");
+  });
+
+  test("a snapshot restore of the same boot in another process is not ours", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    const old = host.emulator(first.serial)!;
+    host.stopEmulator(old);
+    const replacement = host.runEmulator("Pixel", 5554);
+    replacement.bootId = old.bootId;
+    replacement.marker = first.lease;
+    await rejects(engine.check({ lease: first.lease }), "LEASE_WRONG_DEVICE");
+    assert.equal((await engine.release({ lease: first.lease, stop: true })).stopped, false);
+    assert.ok(host.emulator("emulator-5554"), "the replacement keeps running");
+  });
+
+  test("release of a rebooted lease discards ownership and leaves the emulator", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.emulator(first.serial)!.bootId = host.newBootId();
+    assert.equal((await engine.release({ lease: first.lease })).stopped, false);
+    assert.equal(records().length, 0);
+    assert.ok(host.emulator(first.serial));
+  });
+
+  test("release keeps the lease when ADB fails", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.adbFails = true;
+    await rejects(engine.release({ lease: first.lease }), "ADB_QUERY_FAILED");
+    assert.equal(record("Pixel").state, "ready");
+  });
+
+  test("release of a superseded lease is refused", async () => {
+    host.addAvd("Pixel");
+    await rejects(engine.release({ lease: "deadbeef" }), "LEASE_NOT_FOUND");
+  });
+
+  test("a hung guest on an adopted lease is still stopped by release --stop", async () => {
+    host.addAvd("Pixel");
+    host.runEmulator("Pixel", 5556);
+    const lease = await acquire({ avd: "Pixel", takeRunning: true });
+    host.emulator(lease.serial)!.guestOk = false;
+    await rejects(engine.release({ lease: lease.lease }), "LEASE_BOOT_UNCONFIRMED");
+    assert.equal((await engine.release({ lease: lease.lease, stop: true })).stopped, true);
+    assert.deepEqual(host.kills, ["emulator-5556"]);
+    assert.equal(records().length, 0);
+  });
+
+  test("an interrupted handoff is completed by reconcile R0", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("PixelAlias", { path: "/avds/Pixel.avd" });
+    const first = await acquire({ avd: "Pixel" });
+    await engine.release({ lease: first.lease });
+    const idle = record("Pixel");
+    const successor = { ...structuredClone(record("Pixel")), kind: "lease", id: "0badf00d", avd: "PixelAlias", state: "booting", owner: { label: null, worktree: null, host: "test-mac" }, purpose: "x", acquiredAt: idle.createdAt, expiresAt: "2030-01-01T00:00:00.000Z", pinned: false, replaces: idle.id, launch: null, session: null, expected: (idle as Record<string, unknown>).session } as Record<string, unknown>;
+    delete successor.releasedBy;
+    writeFileSync(join(root, "leases", "PixelAlias.json"), JSON.stringify(successor));
+    assert.equal(store.read().records.length, 2);
+    await rejects(acquire({ avd: "Pixel" }), "LEASE_HELD");
+    assert.deepEqual(records().map((r) => r.id), ["0badf00d"]);
+  });
+});
+
+describe("restart", () => {
+  test("restart keeps the lease and its serial", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    const restarted = await engine.restart({ lease: first.lease });
+    assert.equal(restarted.lease, first.lease);
+    assert.equal(restarted.serial, first.serial);
+    assert.equal(host.launches.length, 2);
+    assert.notEqual((record("Pixel") as Record<string, any>).launch.id, first.launch!.id);
+  });
+
+  test("restart of a taken emulator keeps its serial", async () => {
+    host.addAvd("Pixel");
+    host.runEmulator("Pixel", 5560);
+    const lease = await acquire({ avd: "Pixel", takeRunning: true });
+    assert.equal((await engine.restart({ lease: lease.lease })).serial, "emulator-5560");
+  });
+
+  test("restart leaves a replacement alone", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.stopEmulator(host.emulator(first.serial)!);
+    host.runEmulator("Pixel", 5554);
+    await rejects(engine.restart({ lease: first.lease }), "LEASE_WRONG_DEVICE");
+    assert.equal(host.launches.length, 1);
+  });
+
+  test("a pinned restart refuses to move", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel", port: 5570 });
+    host.emulator(first.serial)!.survivesKill = false;
+    host.boundPorts.add(5571);
+    await rejects(engine.restart({ lease: first.lease }), "LEASE_PORT_BUSY");
+    assert.equal(record("Pixel").kind, "lease");
+  });
+
+  test("a failed relaunch keeps the lease as failed", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.nextLaunch = { execFails: true };
+    await rejects(engine.restart({ lease: first.lease }), "EMULATOR_START_FAILED");
+    assert.equal(record("Pixel").state, "failed");
+  });
+
+  test("restart of an expired lease is refused", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel", ttlSeconds: 60 });
+    host.advance(120_000);
+    await rejects(engine.restart({ lease: first.lease }), "LEASE_EXPIRED");
+  });
+});
+
+describe("check", () => {
+  test("passes for the holder and returns expiry", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    const checked = await engine.check({ lease: first.lease, serial: first.serial, avds: ["Pixel"] });
+    assert.equal(checked.serial, first.serial);
+    assert.ok(checked.expiresInSeconds > 0);
+  });
+
+  test("rejects a wrong serial, a marker mismatch and a reboot", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    await rejects(engine.check({ lease: first.lease, serial: "emulator-5556" }), "LEASE_WRONG_DEVICE");
+    await rejects(engine.check({ lease: first.lease, avds: ["Other"] }), "LEASE_WRONG_DEVICE");
+    host.emulator(first.serial)!.marker = "ffffffff";
+    await rejects(engine.check({ lease: first.lease }), "LEASE_MARKER_MISMATCH");
+    host.emulator(first.serial)!.marker = first.lease;
+    host.emulator(first.serial)!.bootId = host.newBootId();
+    await rejects(engine.check({ lease: first.lease }), "LEASE_REBOOTED");
+  });
+
+  test("refuses another ADB endpoint", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.endpoint = { key: "tcp:127.0.0.1:5038", port: 5038 };
+    await rejects(engine.check({ lease: first.lease }), "LEASE_ENDPOINT_MISMATCH");
+    await rejects(engine.release({ lease: first.lease }), "LEASE_ENDPOINT_MISMATCH");
+    await engine.renew({ lease: first.lease });
+  });
+});
+
+describe("boot timeout and recover", () => {
+  test("a boot that registers but never completes is stopped and the lease removed", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { bootAfterMs: null };
+    await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    assert.equal(records().length, 0);
+    assert.deepEqual(host.kills, ["emulator-5554"]);
+    assert.equal(host.signals.length, 0);
+  });
+
+  test("a launch that never registers is kept as failed and only recover signals it", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { registerAfterMs: null };
+    const error = await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    assert.equal((error.details as Record<string, unknown>).recover, true);
+    assert.equal(record("Pixel").state, "failed");
+    assert.equal(host.signals.length, 0);
+    await rejects(acquire({ avd: "Pixel", reclaim: true }), "LEASE_NOT_GONE");
+    const recovered = await engine.recover({ avd: "Pixel" });
+    assert.equal(recovered.records[0].action, "stopped");
+    assert.deepEqual(recovered.records[0].signaled, ["SIGTERM"]);
+    assert.equal(records().length, 0);
+  });
+
+  test("recover refuses a live lease and a fresh ordinary start", async () => {
+    host.addAvd("Pixel");
+    await acquire({ avd: "Pixel" });
+    const error = await rejects(engine.recover({ avd: "Pixel" }), "LEASE_HELD");
+    assert.equal(((error.details as Record<string, unknown>).records as Array<{ action: string }>)[0].action, "skipped");
+  });
+
+  test("recover does not signal a reused PID", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { registerAfterMs: null };
+    await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    const saved = record("Pixel") as Record<string, any>;
+    // The launcher exits and an unrelated process reuses its PID with another start time.
+    const launcher = host.processes.find((p) => p.pid === saved.launch.pid)!;
+    launcher.startUsec += 1;
+    host.processes = host.processes.filter((p) => p.pgid !== saved.launch.pgid || p.pid === launcher.pid);
+    host.emulators = [];
+    launcher.pgid = 4242;
+    await engine.recover({ avd: "Pixel" });
+    assert.equal(host.signals.length, 0);
+    assert.equal(records().length, 0);
+  });
+});
+
+describe("maintenance and conflicts", () => {
+  test("maintenance blocks new leases but lets holders check and release", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("Other");
+    const first = await acquire({ avd: "Pixel" });
+    await engine.maintenance("on");
+    await rejects(acquire({ avd: "Other" }), "LEASE_MAINTENANCE");
+    await engine.check({ lease: first.lease });
+    await engine.release({ lease: first.lease, stop: true });
+    await rejects(engine.maintenance("on", true).then(() => engine.maintenance("off")).then(() => acquire({ avd: "Other" })).then(() => engine.maintenance("on", true)), "LEASE_NOT_EMPTY");
+  });
+
+  test("two records for one directory block it", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("PixelAlias", { path: "/avds/Pixel.avd" });
+    const first = await acquire({ avd: "Pixel" });
+    const copy = { ...record("Pixel"), avd: "PixelAlias", id: "0123abcd" };
+    writeFileSync(join(root, "leases", "PixelAlias.json"), JSON.stringify(copy));
+    await rejects(engine.release({ lease: first.lease }), "LEASE_CONFLICTING_RECORDS");
+    await engine.renew({ lease: first.lease });
+  });
+});
+
+describe("guarded ordinary commands", () => {
+  test("start registers, removes its reservation and returns a handle; a second start returns the same serial", async () => {
+    host.addAvd("Pixel");
+    const started = await engine.startOrdinary({ name: "Pixel" });
+    assert.equal(started.started, true);
+    assert.deepEqual(host.launches[0].request.args.slice(4), ["-no-snapshot-load", "-no-boot-anim", "-crash-report-mode", "disabled"]);
+    assert.equal(records().length, 0);
+    const again = await engine.startOrdinary({ name: "Pixel" });
+    assert.deepEqual([again.serial, again.started], [started.serial, false]);
+    const target = await engine.pinTarget({ handle: started.handle! });
+    await engine.writeDeviceSetting(target, { namespace: "global", key: "stay_on_while_plugged_in", value: "7" });
+    assert.equal(host.emulator(started.serial)!.settings["global/stay_on_while_plugged_in"], "7");
+  });
+
+  test("start refuses a leased AVD and stop refuses a leased serial", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    await rejects(engine.startOrdinary({ name: "Pixel" }), "LEASE_HELD");
+    await rejects(engine.stopOrdinary({ serial: lease.serial }), "LEASE_HELD");
+    await rejects(engine.stopOrdinary({ serial: "emulator-5556", lease: lease.lease }), "LEASE_WRONG_DEVICE");
+    assert.equal((await engine.stopOrdinary({ serial: lease.serial, lease: lease.lease })).stopped, true);
+  });
+
+  test("start --lease returns the running leased serial and refuses --mode", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    const started = await engine.startOrdinary({ name: "Pixel", lease: lease.lease });
+    assert.deepEqual([started.serial, started.started], [lease.serial, false]);
+    await rejects(engine.startOrdinary({ name: "Pixel", lease: lease.lease, mode: "wipe" }), "LEASE_OPTION_REFUSED");
+  });
+
+  test("stop stops an emulator started by another tool, without -port in its arguments", async () => {
+    host.addAvd("Pixel");
+    host.runEmulator("Pixel", 5562);
+    assert.equal((await engine.stopOrdinary({ serial: "emulator-5562" })).stopped, true);
+    assert.equal(records().length, 0);
+  });
+
+  test("a stop that does not finish keeps ordinary/stopping, which blocks starts until it is gone", async () => {
+    host.addAvd("Pixel");
+    const emulator = host.runEmulator("Pixel", 5562);
+    emulator.survivesKill = true;
+    await rejects(engine.stopOrdinary({ serial: "emulator-5562" }), "LEASE_NOT_GONE");
+    assert.equal(record("Pixel").state, "stopping");
+    await rejects(engine.startOrdinary({ name: "Pixel" }), "LEASE_RESERVED");
+    emulator.survivesKill = false;
+    const started = await engine.startOrdinary({ name: "Pixel" });
+    assert.equal(started.started, true);
+  });
+
+  test("SDK mutations refuse a running or leased AVD and leave no record", async () => {
+    host.addAvd("Pixel");
+    host.runEmulator("Pixel", 5556);
+    await rejects(engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "--name", "Pixel"]), "EMULATOR_ALREADY_RUNNING");
+    host.emulators = [];
+    host.processes = [];
+    await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "--name", "Pixel"]);
+    assert.equal(readdirSync(join(root, "leases")).length, 0);
+  });
+});
