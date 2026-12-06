@@ -9,6 +9,7 @@
  *   lease-helper lock   --fd N --timeout-ms T
  *   lease-helper launch --lock-fd N --report-fd R --permit-fd P --exec-error-fd E -- /abs/program [args...]
  *   lease-helper hold   --lock-fd N --report-fd R --permit-fd P --exec-error-fd E -- /abs/program [args...]
+ *   lease-helper procinfo PID [PID...]
  *
  * Exit codes: 0 success, 1 lock timeout, 2 usage or setup error, 3 permission refused
  * (parent closed the permit pipe without granting), 127 exec failed. `hold` otherwise
@@ -30,7 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PROTOCOL_VERSION 1
+#define PROTOCOL_VERSION 2
 #define EXIT_TIMEOUT 1
 #define EXIT_USAGE 2
 #define EXIT_REFUSED 3
@@ -151,6 +152,65 @@ static int report_identity(int fd, const char *role) {
              "{\"ok\":true,\"role\":\"%s\",\"pid\":%d,\"pgid\":%d,\"startSec\":%llu,\"startUsec\":%llu}",
              role, (int)getpid(), (int)getpgrp(), seconds, micros);
     emit(fd, json);
+    return 0;
+}
+
+/* Append text to out as the inside of a JSON string. Returns -1 if it does not fit. */
+static int json_escape(char *out, size_t size, const char *text) {
+    size_t used = strlen(out);
+    for (const unsigned char *c = (const unsigned char *)text; *c; c++) {
+        char piece[8];
+        if (*c == '"' || *c == '\\') snprintf(piece, sizeof piece, "\\%c", *c);
+        else if (*c < 0x20) snprintf(piece, sizeof piece, "\\u%04x", *c);
+        else { piece[0] = (char)*c; piece[1] = 0; }
+        size_t length = strlen(piece);
+        if (used + length + 1 > size) return -1;
+        memcpy(out + used, piece, length + 1);
+        used += length;
+    }
+    return 0;
+}
+
+/* One line per PID: its kernel identity (start time to the microsecond, parent,
+ * process group, executable path); inspectable:false for a live process of another
+ * account; alive:false when no such process exists.
+ * Node cannot read the start time or the real executable of another process. */
+static int command_procinfo(int argc, char **argv) {
+    if (argc < 1) return usage("procinfo needs at least one PID");
+    for (int i = 0; i < argc; i++) {
+        long pid = parse_number(argv[i]);
+        if (pid <= 0) return usage("procinfo PIDs must be positive integers");
+    }
+    for (int i = 0; i < argc; i++) {
+        pid_t pid = (pid_t)parse_number(argv[i]);
+        struct proc_bsdinfo info;
+        char json[PROC_PIDPATHINFO_MAXSIZE * 6 + 256];
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof info) != (int)sizeof info) {
+            /* No identity: either no such process, or one this account cannot inspect
+             * (another user's), which is alive but never one of ours. */
+            int alive = kill(pid, 0) == 0 || errno == EPERM;
+            snprintf(json, sizeof json, alive ? "{\"pid\":%d,\"alive\":true,\"inspectable\":false}"
+                                              : "{\"pid\":%d,\"alive\":false}", (int)pid);
+        } else {
+            char path[PROC_PIDPATHINFO_MAXSIZE] = "";
+            int has_path = proc_pidpath(pid, path, sizeof path) > 0;
+            snprintf(json, sizeof json,
+                     "{\"pid\":%d,\"alive\":true,\"inspectable\":true,\"ppid\":%u,\"pgid\":%u,\"startSec\":%llu,\"startUsec\":%llu,\"path\":",
+                     (int)pid, info.pbi_ppid, info.pbi_pgid,
+                     (unsigned long long)info.pbi_start_tvsec, (unsigned long long)info.pbi_start_tvusec);
+            if (has_path) {
+                strcat(json, "\"");
+                if (json_escape(json, sizeof json - 3, path) != 0) return setup_error(STDOUT_FILENO, "procinfo-path", ENAMETOOLONG);
+                strcat(json, "\"}");
+            } else {
+                strcat(json, "null}");
+            }
+        }
+        size_t length = strlen(json);
+        json[length] = '\n';
+        json[length + 1] = 0;
+        if (write_all(STDOUT_FILENO, json) != 0) return EXIT_USAGE;
+    }
     return 0;
 }
 
@@ -294,7 +354,7 @@ static int command_hold(int argc, char **argv) {
 int main(int argc, char **argv) {
     /* A closed report pipe must fail a write, not kill the helper mid-handoff. */
     signal(SIGPIPE, SIG_IGN);
-    if (argc < 2) return usage("commands: version, lock, launch, hold");
+    if (argc < 2) return usage("commands: version, lock, launch, hold, procinfo");
     if (strcmp(argv[1], "version") == 0 && argc == 2) {
         char json[96];
         snprintf(json, sizeof json, "{\"ok\":true,\"protocol\":%d}", PROTOCOL_VERSION);
@@ -304,5 +364,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "lock") == 0) return command_lock(argc - 2, argv + 2);
     if (strcmp(argv[1], "launch") == 0) return command_launch(argc - 2, argv + 2);
     if (strcmp(argv[1], "hold") == 0) return command_hold(argc - 2, argv + 2);
-    return usage("commands: version, lock, launch, hold");
+    if (strcmp(argv[1], "procinfo") == 0) return command_procinfo(argc - 2, argv + 2);
+    return usage("commands: version, lock, launch, hold, procinfo");
 }

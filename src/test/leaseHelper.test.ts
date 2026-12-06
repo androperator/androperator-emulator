@@ -133,7 +133,30 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
   test("version reports the protocol", () => {
     const result = spawnSync(releaseHelper, ["version"], { encoding: "utf8" });
     assert.equal(result.status, 0);
-    assert.deepEqual(JSON.parse(result.stdout), { ok: true, protocol: 1 });
+    assert.deepEqual(JSON.parse(result.stdout), { ok: true, protocol: 2 });
+  });
+
+  test("procinfo reports kernel identity, other accounts' processes and missing PIDs", () => {
+    const child = spawn("/bin/sleep", ["30"], { stdio: "ignore", detached: true });
+    const pid = track(child.pid);
+    try {
+      const result = spawnSync(releaseHelper, ["procinfo", String(pid), "1", "99999999"], { encoding: "utf8" });
+      assert.equal(result.status, 0);
+      const [mine, launchd, missing] = result.stdout.trim().split("\n").map((line) => JSON.parse(line) as Json);
+      assert.equal(mine.pid, pid);
+      assert.equal(mine.alive, true);
+      assert.equal(mine.inspectable, true);
+      assert.equal(mine.ppid, process.pid);
+      assert.equal(mine.pgid, pid);
+      assert.equal(mine.path, "/bin/sleep");
+      const ps = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" } }).stdout.trim();
+      assert.equal(Math.floor(Date.parse(`${ps} UTC`) / 1000), mine.startSec);
+      assert.ok(Number.isInteger(mine.startUsec) && (mine.startUsec as number) >= 0 && (mine.startUsec as number) < 1_000_000);
+      assert.deepEqual(launchd, { pid: 1, alive: true, inspectable: false });
+      assert.deepEqual(missing, { pid: 99999999, alive: false });
+    } finally {
+      process.kill(pid, "SIGKILL");
+    }
   });
 
   test("usage errors exit 2 without acting", () => {
@@ -148,6 +171,9 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
         ["launch", "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--", "relative/program"],
         ["launch", "--lock-fd", "3", "--report-fd", "3", "--permit-fd", "5", "--exec-error-fd", "6", "--", "/bin/echo"],
         ["hold", "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6"],
+        ["procinfo"],
+        ["procinfo", "12", "x"],
+        ["procinfo", "0"],
         ["hold", "--lock-fd", "2", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--", "/bin/echo"],
       ];
       for (const args of cases) {
