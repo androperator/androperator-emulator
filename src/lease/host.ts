@@ -1,0 +1,98 @@
+// Everything the lease engine observes or does outside its own records goes through
+// this interface. The real implementation is nodeHost.ts; tests use a simulated host.
+import type { Endpoint } from "./endpoint.js";
+import type { ProcessIdentity } from "./records.js";
+import type { AdbDevice, ShellResult } from "./adbSocket.js";
+
+export interface AvdInfo {
+  name: string;
+  /** Realpath of the AVD content directory; aliases share it. */
+  path: string;
+  api: number | null;
+  form: "phone" | "fold" | "tablet" | "wear" | "tv" | "auto";
+  playStore: boolean;
+}
+
+export interface PsEntry {
+  pid: number;
+  pgid: number;
+  args: string;
+}
+
+export interface ProcInfo extends ProcessIdentity {
+  ppid: number;
+  pgid: number;
+  path: string | null;
+}
+
+export interface LaunchRequest {
+  program: string;
+  args: string[];
+  env: Record<string, string>;
+  log: string;
+}
+
+/** Callbacks a launch makes, all inside the caller's lock section. */
+export interface LaunchProgress {
+  /** The helper reported its identity; persist it before permission is granted. */
+  identified(identity: ProcessIdentity & { pgid: number }): void;
+}
+
+export type LaunchOutcome =
+  | { kind: "launched" }
+  | { kind: "exec-failed"; errno: number }
+  | { kind: "possibly-launched" };
+
+export interface HeldResult {
+  ok: boolean;
+  stdout: string;
+  exitCode: number;
+}
+
+export interface Binaries {
+  launcher: string;
+  /** The QEMU binary the launcher selects for these options. */
+  qemu: string;
+}
+
+export interface LockSection {
+  /** Runs a device command as a held command, keeping the lock until it exits. */
+  heldConsoleKill(serial: string): Promise<HeldResult>;
+  heldShell(serial: string, command: string): Promise<HeldResult>;
+  /** Runs `lease-helper launch` with this section's lock descriptor. */
+  launch(request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome>;
+  /** Runs an SDK command as a held command; `identified` persists helper identity first. */
+  heldSdk(program: string, args: string[], identified: (helper: ProcessIdentity, pgid: number) => void): Promise<HeldResult>;
+}
+
+export interface LeaseHost {
+  readonly endpoint: Endpoint;
+  now(): number;
+  sleep(ms: number): Promise<void>;
+  hostBoot(): Promise<string>;
+  /** Takes the fleet lock, runs `body`, releases it (also on throw). */
+  withLock<T>(body: (section: LockSection) => Promise<T>): Promise<T>;
+
+  avds(): Promise<AvdInfo[]>;
+  /** Realpath of the directory a name resolves to, or null if the name is not an AVD. */
+  resolveAvd(name: string): Promise<string | null>;
+  thisHost(): string;
+  pathExists(path: string): boolean;
+
+  /** Throws on ADB failure; never returns an empty list for a failed query. */
+  adbDevices(): Promise<AdbDevice[]>;
+  avdName(serial: string): Promise<string>;
+  shell(serial: string, command: string): Promise<ShellResult>;
+
+  /** Throws on failure. */
+  ps(): Promise<PsEntry[]>;
+  procinfo(pids: number[]): Promise<Map<number, ProcInfo | "uninspectable" | null>>;
+  signalGroup(pgid: number, signal: "SIGTERM" | "SIGKILL"): void;
+
+  bindProbe(port: number): Promise<boolean>;
+  binaries(options: string[]): Binaries;
+  sha256(path: string): Promise<string>;
+  /** Launch log path for a new launch. */
+  logPath(avd: string, launchId: string): string;
+  randomHex(): string;
+}
