@@ -18,6 +18,7 @@
     "dist/",
     "!dist/test/",
     "!dist/**/*.map",
+    "helper/",
     "README.md",
     "LICENSE",
     "NOTICE",

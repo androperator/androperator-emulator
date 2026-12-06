@@ -183,6 +183,14 @@ are not yet supported. Export `ANDROID_AVD_HOME` consistently for those setups.
 GitHub Actions builds, tests and checks a packed installation on Linux and macOS.
 See [releasing](docs/releasing.md) for the first publication and subsequent releases.
 
+Emulator leases are in development. Their native lock and launch helper,
+[`native/lease-helper.c`](native/lease-helper.c), supports macOS on Apple silicon
+only, and nothing in the package uses it yet. On such a Mac, run
+`npm run build:helper` before `npm test` to build it and its real-process
+acceptance tests. `npm run release:pack -- --with-helper ARCHIVE` packs and checks
+a candidate archive that includes the signed helper, and the macOS CI job uploads
+that archive. A plain `npm pack` or `npm run release:pack` never includes the helper.
+
 ## Android Auto Desktop Head Unit
 
 Android Auto uses Google's Desktop Head Unit (DHU), separately from Android

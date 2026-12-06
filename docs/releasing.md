@@ -39,6 +39,9 @@ The workflow checks that the stable release tag matches `package.json`, builds,
 tests, validates the installed archive and publishes that exact archive using OIDC.
 To retry a failed publication, manually run `publish-npm.yml` with the existing tag.
 Published versions cannot be overwritten; retries are for versions not yet published.
+Published archives do not include the lease helper yet. Before the first release that
+uses leases, the publish workflow must pack with `--with-helper` on macOS arm64 and
+publish that archive.
 
 The main Androperator CLI includes the emulator library. The standalone
 `androperator-emulator` command is an optional installation.
