@@ -435,6 +435,177 @@ export class LeaseEngine {
     }, { exempt: true });
   }
 
+  private leaseOf(s: Section, id: string): StoredRecord & { record: LeaseRecord } {
+    const stored = s.find(id);
+    if (!stored || stored.record.kind !== "lease") fail("LEASE_NOT_FOUND", `No lease ${id}`, { lease: id });
+    return stored as StoredRecord & { record: LeaseRecord };
+  }
+
+  private expiry(record: LeaseRecord) {
+    return { expiresAt: record.expiresAt, expiresInSeconds: Math.floor((Date.parse(record.expiresAt) - this.host.now()) / 1000) };
+  }
+
+  // --- check ----------------------------------------------------------------
+
+  async check(request: { lease: string; serial?: string; avds?: string[] }) {
+    return this.section(async (s, avds) => {
+      const { record } = this.leaseOf(s, request.lease);
+      this.conflictCheck(s, record.path);
+      this.endpointCheck(record);
+      if (record.state !== "ready") fail("LEASE_NOT_READY", `Lease ${record.id} is ${record.state}`, { lease: record.id, state: record.state });
+      if (request.avds?.length && !request.avds.some((name) => name === record.avd || avds.some((avd) => avd.name === name && avd.path === record.path))) {
+        fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.avd}`, { lease: record.id, avd: record.avd });
+      }
+      if (request.serial !== undefined && request.serial !== record.serial) fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.serial}`, { lease: record.id, serial: record.serial });
+      const listed = await s.see.listedFor(record.path);
+      if (!listed.some((entry) => entry.serial === record.serial)) fail("LEASE_WRONG_DEVICE", `${record.serial} does not run ${record.avd}`, { lease: record.id });
+      const process = await s.see.emulatorProcess(record.serial, record.path, s.records);
+      if (process.identity.pid !== record.session.process.pid || process.identity.startSec !== record.session.process.startSec || process.identity.startUsec !== record.session.process.startUsec) {
+        fail("LEASE_WRONG_DEVICE", `${record.serial} is served by another emulator process`, { lease: record.id });
+      }
+      const marker = await this.host.shell(record.serial, `cat ${MARKER} 2>/dev/null`);
+      if (marker.stdout.trim() !== record.id) fail("LEASE_MARKER_MISMATCH", `The marker on ${record.serial} names another lease`, { lease: record.id });
+      let bootId: string;
+      try { bootId = await s.see.bootId(record.serial); } catch (error) { fail("LEASE_BOOT_UNCONFIRMED", (error as LeaseFailure).message, { lease: record.id }); }
+      if (bootId !== record.session.bootId) fail("LEASE_REBOOTED", `${record.serial} booted again since lease ${record.id} took it`, { lease: record.id });
+      if (Date.parse(record.expiresAt) <= this.host.now()) fail("LEASE_EXPIRED", `Lease ${record.id} expired; renew it`, { lease: record.id, serial: record.serial });
+      return { lease: record.id, avd: record.avd, serial: record.serial, ...this.expiry(record) };
+    }, { exempt: true });
+  }
+
+  // --- renew ----------------------------------------------------------------
+
+  async renew(request: { lease: string; ttlSeconds?: number }) {
+    return this.section(async (s) => {
+      const { record } = this.leaseOf(s, request.lease);
+      const next = { ...record, expiresAt: iso(this.host.now() + (request.ttlSeconds ?? 3600) * 1000) } as LeaseRecord;
+      s.write(next);
+      return { lease: next.id, avd: next.avd, ...this.expiry(next) };
+    }, { exempt: true });
+  }
+
+  /** Classifies for an operation asked to stop: on a read failure, mark stopping and reclassify. */
+  private async stopClassify(s: Section, stored: StoredRecord): Promise<{ stored: StoredRecord; state: DeviceState }> {
+    try {
+      return { stored, state: await s.deviceState(stored.record as Placed) };
+    } catch (error) {
+      if (!isFailure(error, "LEASE_BOOT_UNCONFIRMED")) throw error;
+      const marked = s.markStopping(stored);
+      return { stored: marked, state: await s.deviceState(marked.record as Placed) };
+    }
+  }
+
+  // --- release --------------------------------------------------------------
+
+  async release(request: { lease: string; stop?: boolean }) {
+    return this.section(async (s) => {
+      let stored: StoredRecord = this.leaseOf(s, request.lease);
+      const record = stored.record as LeaseRecord;
+      this.endpointCheck(record);
+      await this.reconcile(s, record.path);
+      this.conflictCheck(s, record.path);
+      stored = s.find(record.id)!;
+      const done = (stopped: boolean) => ({ released: record.id, avd: record.avd, stopped });
+      const notGone = (current: StoredRecord) => {
+        const latest = s.find(current.record.id);
+        if (latest && latest.record.state !== "stopping") s.write({ ...(latest.record as LeaseRecord), state: "failed", note: "not confirmed gone" } as LeaseFileRecord);
+        fail("LEASE_NOT_GONE", `${record.avd} is not confirmed gone; the lease is kept`, { lease: record.id, recover: true });
+      };
+      if (record.state === "stopping") {
+        if (!(await s.finishStopping(stored))) notGone(stored);
+        s.remove(s.find(record.id)!);
+        return done(true);
+      }
+      let state: DeviceState;
+      if (request.stop) ({ stored, state } = await this.stopClassify(s, stored));
+      else state = await s.deviceState(record);
+      if (stored.record.state === "stopping" && state !== "ours") {
+        // Marked by stopClassify: finish through F.
+        if (!(await s.finishStopping(stored))) notGone(stored);
+        s.remove(s.find(record.id)!);
+        return done(true);
+      }
+      switch (state) {
+        case "ours":
+        case "own-registered":
+          if (state === "ours" && !request.stop) {
+            await s.clearMarker(record.serial, record.id);
+            const idle: LeaseFileRecord = { schema: 2, kind: "idle", id: `idle-${this.host.randomHex()}`, avd: record.avd, path: record.path, state: "idle", endpoint: record.endpoint, serial: record.serial, port: record.port, note: null, createdAt: iso(this.host.now()), updatedAt: iso(this.host.now()), session: record.session!, releasedBy: record.id };
+            s.write(idle);
+            return done(false);
+          }
+          if (!(await s.stop(stored, state))) notGone(stored);
+          s.remove(s.find(record.id)!);
+          return done(true);
+        case "own-unregistered":
+          s.write({ ...record, state: "failed", note: "launch never registered" } as LeaseFileRecord);
+          return fail("LEASE_NOT_GONE", `${record.avd}'s launch never registered; run lease recover`, { lease: record.id, recover: true });
+        case "foreign":
+          s.remove(stored);
+          return done(false);
+        case "absent":
+          if (!(await s.gone(record))) notGone(stored);
+          s.remove(s.find(record.id)!);
+          return done(false);
+      }
+    }, { exempt: true });
+  }
+
+  // --- restart --------------------------------------------------------------
+
+  async restart(request: { lease: string; window?: boolean; audio?: boolean; bootTimeoutSeconds?: number; options?: string[] }) {
+    const claim = await this.section(async (s) => {
+      let stored: StoredRecord = this.leaseOf(s, request.lease);
+      const record = stored.record as LeaseRecord;
+      if (Date.parse(record.expiresAt) <= this.host.now()) fail("LEASE_EXPIRED", `Lease ${record.id} expired; renew it`, { lease: record.id, serial: record.serial });
+      this.endpointCheck(record);
+      await this.reconcile(s, record.path);
+      this.conflictCheck(s, record.path);
+      stored = s.find(record.id)!;
+      const notGone = () => fail("LEASE_NOT_GONE", `${record.avd} is not confirmed gone; the lease is kept`, { lease: record.id, recover: true });
+      if (record.state === "stopping") {
+        if (!(await s.finishStopping(stored))) notGone();
+      } else {
+        const classified = await this.stopClassify(s, stored);
+        stored = classified.stored;
+        const state = classified.state;
+        if (stored.record.state === "stopping") {
+          // Marked because the session could not be read: finish through F.
+          if (state === "own-unregistered") fail("LEASE_NOT_GONE", `${record.avd}'s launch never registered; run lease recover`, { lease: record.id, recover: true });
+          if (!(await s.finishStopping(stored))) notGone();
+        } else if (state === "ours" || state === "own-registered") {
+          if (!(await s.stop(stored, state))) notGone();
+        } else if (state === "own-unregistered") {
+          fail("LEASE_NOT_GONE", `${record.avd}'s launch never registered; run lease recover`, { lease: record.id, recover: true });
+        } else if (state === "foreign") {
+          fail("LEASE_WRONG_DEVICE", `${record.avd} now runs another emulator; leaving it alone`, { lease: record.id });
+        } else if (!(await s.gone(record))) notGone();
+      }
+      const current = s.find(record.id)!.record as LeaseRecord;
+      const exclude = new Set([record.id]);
+      let port = current.port;
+      if (!(await s.portAvailable(port, exclude))) {
+        if (current.pinned) fail("LEASE_PORT_BUSY", `Pinned port ${port} is not free; the lease is kept`, { lease: record.id, port });
+        port = await s.allocatePort(null, exclude);
+      }
+      const options = managedOptions(LEASE_START_OPTIONS, { window: !!request.window, audio: !!request.audio }, request.options ?? []);
+      const launch = await this.intentLaunch(current.avd, "lease", options);
+      const { stoppingSince: _st, expected: _ex, ...rest } = current as LeaseRecord & { stoppingSince?: string; expected?: Session | null };
+      void _st; void _ex;
+      s.write({ ...rest, state: "booting", serial: `emulator-${port}`, port, session: null, expected: null, note: null, replaces: null, launch } as LeaseFileRecord);
+      try {
+        await this.runLaunch(s, record.id, current.avd, port, { createdHere: false });
+      } catch (error) {
+        throw error;
+      }
+      return { id: record.id, launchId: launch.id, serial: `emulator-${port}`, path: current.path };
+    });
+    const booted = await this.awaitBoot(claim.id, claim.launchId, claim.serial, claim.path, (request.bootTimeoutSeconds ?? 180) * 1000, true);
+    if (!booted) await this.bootTimeout(claim.id, claim.launchId, true);
+    const ready = await this.finalize(claim.id, claim.launchId);
+    return { lease: ready.id, avd: ready.avd, serial: ready.serial, ...this.expiry(ready), launch: ready.launch ? { id: ready.launch.id, pid: ready.launch.pid, log: ready.launch.log } : null };
+  }
+
   // Used by later operations.
   async deviceState(s: Section, stored: StoredRecord): Promise<DeviceState> {
     return s.deviceState(stored.record as Placed);
