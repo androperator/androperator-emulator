@@ -11,7 +11,9 @@ package's `protocolVersion`.
 
 Leases are supported on macOS on Apple silicon (`process.platform === "darwin"`
 and `process.arch === "arm64"`) with the packaged `lease-helper` present and
-runnable. `androperator-emulator --version` reports:
+runnable. Phase 2 adds `lease-helper procinfo PID`, which prints the process's
+kernel start time (`startSec`, `startUsec`) and process group, and the engine reads
+the host boot from `sysctl kern.bootsessionuuid`. `androperator-emulator --version` reports:
 
 ```json
 {
@@ -83,9 +85,11 @@ lease acquire --purpose P [--avd NAME | --api N --form F --playstore] [--port P]
 
 `--take-running` and `--reclaim` require `--avd`. `--ttl` defaults to 60m,
 `--boot-timeout` to 180s, `--wait` to 0. Data: `{lease, avd, serial, endpoint,
-expiresAt, expiresInSeconds, expired, adopted, reclaimed, launch}` where `adopted`
+expiresAt, expiresInSeconds, adopted, reclaimed, launch}` where `adopted`
 is true for idle handoffs and `--take-running`, `reclaimed` is the replaced lease ID
-or null, and `launch` is `{id, pid, log}` or null.
+or null, and `launch` is `{id, pid, log}` or null. A lease that expired while it
+booted is not success: the call fails `LEASE_EXPIRED` with `details {lease,
+serial}`, and the holder renews it.
 
 ### `lease check --lease ID [--serial S] [--avd NAME ...]`
 
@@ -99,7 +103,8 @@ Data: `{lease, avd, expiresAt, expiresInSeconds}`.
 
 ### `lease restart --lease ID [--window] [--audio] [--boot-timeout D]`
 
-Data: `{lease, avd, serial, expiresAt, expiresInSeconds, expired, launch}`.
+Data: `{lease, avd, serial, expiresAt, expiresInSeconds, launch}`. Expiry during
+the boot fails `LEASE_EXPIRED` as for `acquire`.
 
 ### `lease release --lease ID [--stop]`
 
@@ -107,9 +112,9 @@ Data: `{released, avd, stopped}`.
 
 ### `lease recover --avd NAME`
 
-Data: `{avd, recovered, signaled, record}` where `signaled` lists the signals sent
-(`[]`, `["SIGTERM"]` or `["SIGTERM","SIGKILL"]`) and `record` is the removed record's
-kind and ID.
+Data: `{avd, recovered, signaled, records}` where `signaled` lists the signals sent
+(`[]`, `["SIGTERM"]` or `["SIGTERM","SIGKILL"]`) and `records` lists each removed
+record's `{kind, id, file, action}` (`action`: `stopped`, `discarded`, `removed`).
 
 ### `lease maintenance on [--require-empty] | off | status`
 
@@ -122,16 +127,16 @@ These replace the current `start` and `stop`.
 
 | Command | Data |
 | --- | --- |
-| `start NAME [--mode quick|cold|wipe] [--headless] [--lease ID]` | `{avdName, serial, booted, started}`. `--mode` defaults to `quick`; the default remains a window with audio, `--headless` adds `-no-window -no-audio` (as today). `started` is false when the AVD was already running unleased. With `--lease`, it is `lease restart` and returns that data. |
-| `stop --serial S [--lease ID]` | `{avdName, serial, stopped}`. With `--lease`, it is `lease release --stop`. |
+| `start NAME [--mode cold|quick|wipe] [--headless] [--lease ID]` | `{avdName, serial, booted, started}`. `--mode` defaults to `cold` (`-no-snapshot-load -no-boot-anim`, today's boot); `quick` loads the quickboot snapshot. The default remains a window with audio; `--headless` adds `-no-window -no-audio` (as today). `started` is false when the AVD was already running unleased, or, with `--lease`, already running in the lease's session. With `--lease`, a stopped leased AVD is restarted as `lease restart`, and a different AVD refuses `LEASE_WRONG_DEVICE`. |
+| `stop --serial S [--lease ID]` | `{avdName, serial, stopped}`. With `--lease`, it is `lease release --stop`; `S` must be the lease's serial, else `LEASE_WRONG_DEVICE`. |
 
 `create`, `delete` and `storage` keep their arguments and results; on supported
 Macs they run as guarded SDK mutations.
 
 **CLI breaking changes in 0.4.0:** `stop <name>` becomes `stop --serial S`;
 `start` on an AVD already running unleased succeeds with `started: false` instead of
-failing `EMULATOR_ALREADY_RUNNING`; `start` gains `--mode` (quick remains the
-default boot).
+failing `EMULATOR_ALREADY_RUNNING`; `start` gains `--mode` (the default, `cold`,
+is today's boot; `quick` is new).
 
 ## Error codes
 
@@ -220,13 +225,15 @@ exposes `--window`, `--audio` and `--mode`; the library takes the allowlist.
 
 ## Containment allowlist
 
-Automatic cleanup of a launch that never registered requires its launcher and QEMU
-fingerprints **and its exact launch options** (the full option list after `-avd` and
-`-port`, in order) to match an entry in `dist/containment-allowlist.json`:
+Automatic cleanup of a launch that never registered requires its launcher
+fingerprint, the fingerprint of the QEMU binary the launcher selects for those
+options (headless with `-no-window`, windowed otherwise) **and its exact launch
+options** (the full option list after `-avd` and `-port`, in order) to match an
+entry in `dist/containment-allowlist.json`. Each entry names one QEMU binary:
 
 ```json
 { "version": 1, "entries": [ { "arch": "arm64", "emulatorVersion": "37.2.13.0",
-  "launcherSha256": "…", "qemuSha256": "…",
+  "launcherSha256": "…", "qemuBinary": "qemu-system-aarch64-headless", "qemuSha256": "…",
   "launchOptions": ["-no-snapshot", "-crash-report-mode", "disabled", "-no-window", "-no-audio"] } ] }
 ```
 

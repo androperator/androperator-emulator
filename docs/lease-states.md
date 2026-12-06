@@ -25,7 +25,11 @@ keeps today's unleased behavior, and `lease` commands fail with
 | Records of a directory | Every record whose `path` is the directory, plus every record (including a corrupt one) whose file name is a name that resolves to the directory. |
 | Lease ID | 8 lowercase hex characters. Idle records use `idle-` plus 8 hex, reservations `res-` plus 8 hex. |
 | Launch generation | The `launch.id` of the record's current launch (8 hex). A new launch of the same lease gets a new generation. |
-| Boot ID | `/proc/sys/kernel/random/boot_id` read from the guest. It changes on every guest boot. |
+| Host boot | `kern.bootsessionuuid`, which changes on every host boot and does not move when the clock is set. |
+| Process identity | `{pid, startSec, startUsec}`, read with `lease-helper procinfo PID` (the kernel's process start time, to the microsecond). A process matches an identity only if the PID exists with that exact start time. |
+| Emulator process | For a serial `emulator-P` and a directory: the process whose arguments name the AVD (`-avd N` or `@N`, for any alias or the record's filed name) and contain `-port P`. Exactly one such process must exist; none or several is "cannot tell" for that serial. |
+| Boot ID | `/proc/sys/kernel/random/boot_id` read from the guest. It changes on every guest boot but is restored by a snapshot load. |
+| Session | `{serial, bootId, process}`: a boot ID together with the identity of the emulator process serving the serial. A device is in a recorded session only when the serial lists the directory, the boot ID read from it matches, **and** its emulator process matches the recorded identity. The process identity rules out a snapshot restore of the same boot ID in another process. |
 | Marker | `/data/local/tmp/androperator-lease` on the guest, holding the lease ID. Written with read-back, removed with an on-device compare-and-delete. |
 | Endpoint | The ADB server a record's device actions go through, normalized (see [lease-protocol.md](lease-protocol.md#adb-endpoint)). |
 | Held command | A command run under `lease-helper hold`, so the fleet lock stays held until it and its descendants exit, even if Node dies. Device commands are held commands run through the package's held device client. |
@@ -34,28 +38,43 @@ keeps today's unleased behavior, and `lease` commands fail with
 ## Records
 
 Every record has `schema: 2`, `kind`, `id`, `avd` (the name it is filed under),
-`path` (AVD directory), `state`, `endpoint`, `serial`, `port`, `note`,
-`createdAt` and `updatedAt`. Kinds and their states:
+`path` (AVD directory), `state`, `endpoint`, `note`, `createdAt` and `updatedAt`.
+The other fields depend on kind and state. A field marked "set" is required and
+non-null, "null" must be null, "opt" may be either, and a field not listed for a
+state must be absent.
 
-| Kind | States | Created by | Extra fields |
-| --- | --- | --- | --- |
-| `lease` | `booting`, `ready`, `stopping`, `failed` | `lease acquire` | `owner {label, worktree, host}`, `purpose`, `acquiredAt`, `expiresAt`, `pinned`, `bootId`, `stoppingSince`, `launch` (null for adopted boots and idle handoffs) |
-| `idle` | `idle` | `lease release` of a running, confirmed boot | `bootId` (required), `releasedBy`; never a `launch` |
-| `ordinary` | `booting`, `stopping`, `failed` | guarded ordinary start (`booting`), guarded ordinary stop (`stopping`) | start: `launch`, `deadline`; stop: `bootId` (null if it could not be read), `stoppingSince` |
-| `sdk` | `writing` | a guarded SDK mutation | `operation` (`create`, `replace`, `delete`, `storage`), `name`, `helper` and `child` identities, `pgid` |
+| Kind/state | `serial`, `port` | `session` | `launch` | Other |
+| --- | --- | --- | --- | --- |
+| `lease/booting` | set | null | opt (null for an adoption or idle handoff) | lease fields; `expected` (the session an idle handoff expects, else null) |
+| `lease/ready` | set | set | opt | lease fields |
+| `lease/stopping` | set | opt | opt | lease fields; `stoppingSince` set |
+| `lease/failed` | set | opt | opt | lease fields |
+| `idle/idle` | set | set | absent | `releasedBy` (lease ID) |
+| `ordinary/booting` | set | null | set | `deadline` set |
+| `ordinary/stopping` | set | opt | opt | `stoppingSince` set; `deadline` set when it has a launch |
+| `ordinary/failed` | set | null | set | `deadline` set |
+| `sdk/writing` | absent | absent | absent | `operation` (`create`, `replace`, `delete`), `name`, `helper` and `child` process identities, `pgid` |
 
-`launch` is `{id, mode, pid, pgid, startSec, startUsec, hostBootSec, launcher {path,
-sha256}, qemu {path, sha256} | null, options, log, phase, registered}`.
+Lease fields are `owner {label, worktree, host}`, `purpose`, `acquiredAt`,
+`expiresAt` and `pinned`. `session` is `{bootId, process}` for the record's
+`serial`.
 
+`launch` is `{id, mode, pid, pgid, startSec, startUsec, hostBoot, launcher {path,
+sha256}, qemu {path, sha256}, options, log, phase, registered}`.
+
+- `qemu` is the QEMU binary the launcher selects for the options: the headless
+  binary when `-no-window` is present, the windowed one otherwise.
 - `phase`: `intent` (written before the helper starts), `identified` (helper identity
   persisted, permission not yet granted), `granted`, `exec-failed`, or
   `possibly-launched` (the exec-error pipe closed without a report).
 - `pid`, `pgid`, `startSec`, `startUsec` are null in `intent`.
-- `registered` becomes true, in a lock section, the first time ADB is seen listing
-  the expected serial for this directory during this generation.
+- `registered` becomes true, in a lock section, the first time ADB lists the
+  expected serial for this directory during this generation and that serial's
+  emulator process is a member of the launch's process group, running the QEMU
+  binary at `qemu.path` (checked with `lsof`).
 
 Validation is strict. A record that does not parse, has unknown or missing fields,
-an invalid kind/state pair, a `ready` or `idle` state without a boot ID, a
+an invalid kind/state pair, a field set that does not match the table, a
 non-finite time, or names a different AVD than its file is **corrupt**.
 
 Records are written atomically (temporary file in `leases/`, `fsync`, `rename`).
@@ -65,24 +84,28 @@ never none. An unreadable `leases/` directory is an error, never an empty fleet.
 
 ## Invariants
 
-1. Every mutation re-reads the records under the lock and compares the lease ID
+1. Every mutation re-reads the records under the lock and compares the record ID
    **and** the launch generation it acts for. A mismatch refuses the action and
    leaves the newer record and its emulator alone.
 2. Work that drops the lock (registration and boot waits) rechecks the generation
    when it takes the lock again.
 3. `ready` is written only from `booting`, only after the boot ID is read, the
-   marker is written and read back, and the boot ID is read again and matches.
-4. `stopping` is written before any shutdown is dispatched. A `stopping` record is
-   never adopted and never handed off. It is removed only after the gone barrier.
+   marker is written and read back, the boot ID is read again and matches, and the
+   emulator process identity is read; the session is recorded with it.
+4. `stopping` is written before any shutdown is dispatched and before any signal,
+   by every operation including `lease recover`. A `stopping` record is never
+   adopted, handed off or discarded. It is removed only after the gone barrier.
 5. Nothing boots an AVD while it is [running](#classifications), or while any
-   record other than a removable `idle` record exists for its directory.
-6. A record is removed only after the gone barrier, except: an `idle` handoff
-   (replaced by its lease), discarding ownership of a [foreign](#classifications)
-   emulator, removing an `ordinary/booting` record whose own launch registered, and
-   removing a lease whose launch failed to exec.
-7. A port is reserved by every non-idle record (`port`, and the port of `serial`),
-   except records being reclaimed in the same lock section, and by every emulator
-   serial ADB lists.
+   record exists for its directory after [reconcile](#reconcile).
+6. A record is removed only after the gone barrier, except:
+   - an `idle` record replaced by its successor (a handoff, or a guarded ordinary
+     start returning that running emulator);
+   - discarding ownership of a [foreign](#classifications) emulator (never for a
+     `stopping` record);
+   - removing an ordinary or lease record whose own launch is registered, once
+     that start has succeeded;
+   - removing a record created by this operation whose launch failed to exec.
+7. Ports are allocated only by the [port rule](#port-allocation).
 8. The package sends **no automatic host signals**. Signals are sent only by
    `lease recover`, after re-verifying the recorded process identity.
 9. Every device action goes through the record's endpoint. Remote endpoints are
@@ -91,41 +114,42 @@ never none. An unreadable `leases/` directory is an error, never an empty fleet.
     **conflict**: every operation on it refuses `LEASE_CONFLICTING_RECORDS`, except
     `lease status`, `lease renew` and `lease recover`.
 11. When `maintenance` exists in the root, every new lease operation and guarded
-    mutation refuses `LEASE_MAINTENANCE`, except `lease status`, `lease
-    maintenance` and `lease recover`. Continuation sections still run, so an
+    mutation refuses `LEASE_MAINTENANCE`, except `lease status`, `lease renew`,
+    `lease maintenance` and `lease recover`. Continuation sections still run, so an
     operation already under way finishes or fails cleanly.
 
 ## Classifications
 
 **Running.** A directory is running when ADB lists an emulator whose `emu avd name`
-resolves to it, **or** `ps` shows a process whose arguments contain `-avd NAME` or
-`@NAME` for any of its aliases. ADB or `ps` failure is an error ("cannot tell"),
-never "not running". An emulator ADB lists but cannot identify makes every
-directory "cannot tell".
+resolves to it, **or** `ps` shows a process whose arguments contain `-avd N` or
+`@N` for any alias of it or the filed name of any of its records. ADB or `ps`
+failure is an error ("cannot tell"), never "not running". An emulator ADB lists but
+cannot identify makes every directory "cannot tell".
 
 **Own launch alive** (a record whose launch reached `identified` and whose
-`hostBootSec` matches the host's current boot): the recorded PID exists with the
-recorded start time (seconds and microseconds), or the recorded process group has
-a live member.
+`hostBoot` equals the current host boot): the recorded PID matches the recorded
+process identity, or the recorded process group has a live member.
 
 **Own launch registered**: own launch alive, ADB lists the record's serial, `emu
-avd name` on it resolves to the directory, and a process running that AVD (`-avd`
-or `@` alias) with `-port <record's port>` is a member of the recorded process
-group.
+avd name` on it resolves to the directory, and the serial's emulator process is a
+member of the recorded process group.
 
 **Device state** of a record, the first that applies:
 
 | State | Condition |
 | --- | --- |
-| `ours` | The record has a boot ID, ADB lists the record's serial for this directory, and the boot ID read from it equals the record's. |
-| `own-registered` | Own launch registered (and not `ours`). |
+| `ours` | The record has a session and the device is in it. |
+| `own-registered` | The record has no session, or is `stopping`, and its own launch is registered. |
 | `own-unregistered` | Own launch alive but not registered. |
 | `foreign` | The directory is running, and none of the above. |
 | `absent` | The directory is not running. |
 
-A boot-ID read failure on the record's serial is an error that keeps the record
-(`LEASE_BOOT_UNCONFIRMED`), except for a `stopping` record, where the classification
-continues as if the boot ID did not match.
+So a recorded session that rebooted (a new boot ID in the same process) or was
+replaced (the same boot ID in another process) is `foreign`, not ours, unless the
+record is `stopping`. A boot-ID read failure on the record's serial, or "cannot
+tell" for its emulator process, is an error that keeps the record
+(`LEASE_BOOT_UNCONFIRMED`), except for a `stopping` record, where classification
+continues as if the session did not match.
 
 **Stale reason** (`lease` records only; never frees anything by itself):
 `failed` → "failed"; `stopping` for more than five minutes → "stuck stopping";
@@ -147,9 +171,8 @@ A record passes the gone barrier only when all of these hold, in one lock sectio
    to the persisted values. Otherwise an unregistered launch is never confirmed gone
    automatically.
 
-A record whose `launch.hostBootSec` is older than the host's current boot skips
-items 2 and 3: its identities are void after a host reboot, and item 1 alone
-decides.
+A record whose `launch.hostBoot` differs from the current host boot skips items 2
+and 3: its identities are void after a host reboot, and item 1 alone decides.
 
 Operations wait for the barrier with a bound (30 s unless stated), rechecking every
 second inside the same lock section; on timeout they keep the record and fail
@@ -157,25 +180,69 @@ second inside the same lock section; on timeout they keep the record and fail
 
 ## Shared steps
 
-**Stop** (S), for a record whose device state is `ours` or `own-registered`: mark
-the record `stopping` (keeping its boot ID), then for a lease in `ours` clear the
-marker, then run the held console `kill` on the record's serial, then the gone
-barrier.
+### Reconcile
 
-**Finish stopping** (F), for a `stopping` record: if its device state is `ours` or
-`own-registered`, run the held console `kill` again (for `ordinary/stopping`:
-when the recorded serial runs the recorded boot ID); then the gone barrier. This
-lets the holder finish a shutdown whose dispatch was interrupted.
+Every operation except `lease status`, `lease renew`, `lease check` and `lease
+maintenance` first reconciles the records of each directory it is about to act on,
+in its lock section. The first matching row applies to each record; a record not
+matched is left for the operation's own table.
 
-**Launch** (any managed start, leased or ordinary), in one lock section:
+| Step | Record | Condition | Action |
+| --- | --- | --- | --- |
+| R1 | `ordinary/booting`, `ordinary/failed` | own launch registered | remove (that start succeeded) |
+| R2 | `ordinary/booting`, `ordinary/failed` | passes the gone barrier | remove |
+| R3 | `ordinary/stopping` | after F, passes the gone barrier | remove |
+| R4 | `sdk/writing` | its process group is empty and neither recorded identity matches a live process | reconcile the AVD files (below); if consistent, remove; if not, keep it (recover removes it and reports the inconsistency) |
+| R5 | `idle` | the device is not in its session, and the record passes the gone barrier | remove |
+
+R4 is safe because the lock is held: no process can have inherited the writer's
+lock section. File consistency: for `delete`, the AVD directory and its `.ini` are
+both absent or both present; for `create` and `replace`, both are present and
+parse. R5's barrier is item 1 alone (idle records have no launch), so an idle
+record whose emulator still runs another session is left for the operation's table.
+
+### Stop (S)
+
+For a record whose device state is `ours` or `own-registered`: mark the record
+`stopping` (keeping its session), then, for a lease in `ours`, clear the marker,
+then run the held console `kill` on the record's serial, then the gone barrier. A
+failed barrier keeps the record `stopping`.
+
+### Finish stopping (F)
+
+For a `stopping` record. If the record has a launch, use its device state: for
+`ours` or `own-registered`, run the held console `kill` again. If it has no launch,
+run the `kill` only when the device is in the record's session. Then the gone
+barrier. This lets a later operation finish a shutdown whose dispatch was
+interrupted, and never kills an emulator that took the serial since.
+
+### Port allocation
+
+A port P is available to a record only when, in the current lock section:
+
+1. P is an even port in 5554–5584.
+2. No record other than the acting record, and records being replaced in this
+   section, has `port` P or `serial` `emulator-P`. (A restart excludes only its own
+   record.)
+3. ADB lists no serial `emulator-P`.
+4. Binding TCP `127.0.0.1:P` and `127.0.0.1:P+1`, with `SO_REUSEADDR`, both succeed
+   (the sockets are closed at once).
+
+A requested `--port` that is not available fails `LEASE_PORT_BUSY` (retryable).
+Otherwise the lowest available port is used; none available fails
+`LEASE_PORT_BUSY` (retryable).
+
+### Launch
+
+Any managed start, leased or ordinary, in one lock section:
 
 1. Write the record with `launch.phase = intent`, the allocated port, the launch
-   options and the SHA-256 of the launcher and its QEMU binary.
+   options and the SHA-256 of the launcher and the QEMU binary it selects for those
+   options.
 2. Run `lease-helper launch` with the fleet lock descriptor; persist the reported
    identity (`identified`); grant.
-3. On an exec-error report, record `exec-failed`; a lease or ordinary record created
-   by this operation is then removed (freeing the port), a restarted lease is marked
-   `failed`.
+3. On an exec-error report, record `exec-failed`; a record created by this operation
+   is then removed (freeing the port), a restarted lease is marked `failed`.
 4. EOF on the exec-error pipe without a report records `possibly-launched`, and the
    record is kept until registration or the gone barrier.
 
@@ -185,22 +252,26 @@ half-started launch. Launch options:
 | Start | Options |
 | --- | --- |
 | lease acquire, lease restart | `-no-snapshot` (cold boot, no save, as Python) |
-| ordinary `quick` | none (loads the quickboot snapshot) |
-| ordinary `cold` | `-no-snapshot-load` |
-| ordinary `wipe` | `-wipe-data` |
+| ordinary `cold` (the default) | `-no-snapshot-load -no-boot-anim` (today's `start`) |
+| ordinary `quick` | `-no-boot-anim` (loads the quickboot snapshot) |
+| ordinary `wipe` | `-wipe-data -no-boot-anim` |
 | every managed start | then `-crash-report-mode disabled` (without it `crashpad_handler` leaves the process group); then `-no-window` and `-no-audio` (lease starts unless `--window`/`--audio`; ordinary starts only with `--headless`, keeping today's windowed default); then allowlisted caller options, in the order given |
 
-**Registration and boot wait** (unlocked): poll every 3 seconds. The first time ADB
-lists the expected serial for the directory, take the lock briefly, recheck the
-generation and set `launch.registered`. Continue until `sys.boot_completed=1`
-(lease starts) or registration (ordinary starts), up to the boot timeout (default
-180 s).
+### Registration and boot wait
+
+Unlocked: poll every 3 seconds. The first time ADB lists the expected serial for
+the directory, take the lock briefly, recheck the generation, check the
+registration conditions under [Records](#records) and set `launch.registered`.
+Continue until `sys.boot_completed=1` (lease starts) or registration (ordinary
+starts), up to the boot timeout (default 180 s).
 
 ## Operations
 
 "Refuse" means the operation fails with the named error and changes nothing. Every
-table assumes the lock is held, the endpoint is local and maintenance is off
-(except continuation sections). Rows apply in order; the first match wins.
+table assumes the lock is held, the endpoint is local, maintenance is off (except
+continuation sections), and [reconcile](#reconcile) has run. Rows apply in order;
+the first match wins. "Endpoint differs" applies to operations that touch the
+device; `lease renew` does not check it.
 
 ### `lease acquire`
 
@@ -216,48 +287,47 @@ Each candidate directory is classified:
 | more than one | any | blocked: `LEASE_CONFLICTING_RECORDS` |
 | one corrupt | any | blocked: `LEASE_CORRUPT_RECORD` |
 | one `idle`, endpoint differs | any | blocked: `LEASE_ENDPOINT_MISMATCH` (*deviation: Python did not check the endpoint here*) |
-| one `idle` | the record's serial runs the record's boot ID | **idle handoff** |
-| one `idle` | otherwise | as if there were no record (the idle record is removed after the successor is written, or when the next mutation passes the gone barrier for it) |
+| one `idle` | the device is in its session, and with `--port` its serial is `emulator-<port>` | **idle handoff** |
+| one `idle` | otherwise (its emulator runs another session) | as "none", with the idle record removed after the successor is written |
 | one `lease`, no stale reason | any | held: `LEASE_HELD` (retryable) |
 | one `lease`, stale, no `--reclaim` | any | held: `LEASE_HELD` with the stale reason (retryable) |
 | one `lease`, stale, `--reclaim`, endpoint differs | any | blocked: `LEASE_ENDPOINT_MISMATCH` |
-| one `lease/stopping` (stuck), `--reclaim` | any | finish through F as the reclaimer, then as "none, not running" if the gone barrier passes; otherwise blocked `LEASE_NOT_GONE` |
-| one `lease` (not `stopping`), stale, `--reclaim` | running, `--take-running` | **adopt**, replacing the stale record without the gone barrier |
-| one `lease` (not `stopping`), stale, `--reclaim` | running, no `--take-running` | blocked: `LEASE_RUNNING_UNLEASED` |
+| one `lease/stopping` (stuck), `--reclaim` | any | F as the reclaimer; if the barrier passes, remove the record and continue as "none, not running"; otherwise blocked `LEASE_NOT_GONE` |
+| one `lease` (not `stopping`), stale, `--reclaim` | own launch alive but not registered | blocked: `LEASE_NOT_GONE` (`details.recover = true`) |
+| one `lease` (not `stopping`), stale, `--reclaim` | running, ADB lists it, `--take-running`, and with `--port` the serial matches | **adopt**, replacing the stale record without the gone barrier |
+| one `lease` (not `stopping`), stale, `--reclaim` | running, ADB lists it, `--take-running`, `--port` serial differs | blocked: `LEASE_PORT_BUSY` |
+| one `lease` (not `stopping`), stale, `--reclaim` | running, ADB lists it, no `--take-running` | blocked: `LEASE_RUNNING_UNLEASED` |
+| one `lease` (not `stopping`), stale, `--reclaim` | running, ADB does not list it | skipped (starting or shutting down; retryable) |
 | one `lease` (not `stopping`), stale, `--reclaim` | not running | gone barrier required (blocked `LEASE_NOT_GONE` if it fails); then **boot**, replacing the stale record |
-| one `ordinary/booting` | own launch registered | the record is removed (that start succeeded); continue as "none" |
-| one `ordinary/booting`, `ordinary/failed` | otherwise | reserved: `LEASE_RESERVED` (retryable) |
-| one `ordinary/stopping` | after F, gone barrier passes | the record is removed; continue as "none, not running" |
-| one `ordinary/stopping` | otherwise | reserved (retryable) |
-| one `sdk/writing` | its process group is empty | the record is reconciled and removed (we hold the lock, so no writer inherited it); continue as "none" |
-| one `sdk/writing` | otherwise | reserved (retryable) |
-| none | running, ADB lists it | with `--avd --take-running`: **adopt** (with `--port`, the serial must match, else `LEASE_PORT_BUSY`); with `--avd` only: blocked `LEASE_RUNNING_UNLEASED`; without `--avd`: skipped |
+| one `ordinary` or `sdk` record (left by reconcile) | any | reserved: `LEASE_RESERVED` (retryable) |
+| none | running, ADB lists it | with `--avd --take-running`: **adopt** (with `--port`, the serial must match, else blocked `LEASE_PORT_BUSY`); with `--avd` only: blocked `LEASE_RUNNING_UNLEASED`; without `--avd`: skipped (retryable) |
 | none | running, ADB does not list it | skipped (starting or shutting down; retryable) |
 | none | not running | **boot** |
 
-Choice: with `--avd`, the single candidate's classification decides. Without it,
-the first candidate (in name order) classified **idle handoff** wins, else the first
-classified **boot**; others are skipped. A blocked classification fails at once. If
-nothing is chosen and every reason is retryable, `--wait D` retries every 10 seconds
-until `D` passes, then fails with the last reason (`LEASE_NONE_AVAILABLE` without
-`--avd`).
+Choice: with `--avd`, the single candidate's classification decides, and a blocked
+classification fails at once. Without `--avd`, blocked candidates are excluded; the
+first remaining candidate (in name order) classified **idle handoff** wins, else
+the first classified **boot**. If nothing is chosen, `--wait D` retries every 10
+seconds while any candidate is held, reserved or skipped, until `D` passes. It then
+fails with that candidate's reason with `--avd`, or `LEASE_NONE_AVAILABLE` without
+it (`details.excluded` lists blocked candidates and their codes).
 
-**Boot**: allocate a port (`--port` must be available, else `LEASE_PORT_BUSY`,
-retryable), write `lease/booting` (successor first, `note` naming any reclaimed
-ID), launch, wait unlocked, finalize.
+**Boot**: allocate a port, write `lease/booting` (successor first, `note` naming
+any reclaimed ID), launch, wait unlocked, finalize.
 
 **Adopt** and **idle handoff**: write `lease/booting` with the running serial and no
-launch (for a handoff, the idle record's boot ID); finalize, expecting that boot for
-a handoff.
+launch; a handoff sets `expected` to the idle record's session. Finalize.
 
 **Finalize** (continuation section): require the same lease ID and generation and
 state `booting` (a `stopping` or `failed` record is never revived). Read the boot ID
-on the expected serial (for an adoption, the serial must still run the directory);
+on the expected serial (for an adoption, the serial must still list the directory);
 write and read back the marker; read the boot ID again (*deviation: Python read it
-only before the marker*). On a mismatch or failure, a handoff writes a fresh `idle`
-record for the same boot and fails `LEASE_HANDOFF_FAILED`; otherwise the lease is
-marked `failed` (`LEASE_BOOT_UNCONFIRMED` or `LEASE_MARKER_FAILED`). On success set
-`ready` with the boot ID. If the lease expired meanwhile, it stays `ready` and the
+only before the marker*); read the serial's emulator process identity. For a
+handoff, the boot ID and process must equal `expected`. On a mismatch or failure, a
+handoff writes a fresh `idle` record for `expected` when the device is still in
+that session, and fails `LEASE_HANDOFF_FAILED`; otherwise the lease is marked
+`failed` (`LEASE_BOOT_UNCONFIRMED` or `LEASE_MARKER_FAILED`). On success set
+`ready` with the session. If the lease expired meanwhile, it stays `ready` and the
 operation fails `LEASE_EXPIRED` with `details {lease, serial}`; the holder renews it
 (as Python).
 
@@ -265,11 +335,12 @@ operation fails `LEASE_EXPIRED` with `details {lease, serial}`; the holder renew
 
 | Device state | Result |
 | --- | --- |
-| `own-registered` | S. After the barrier: a fresh lease is removed, a restarted lease marked `failed`. |
+| `own-registered` | S. If the barrier passes, a fresh lease is removed and a restarted lease marked `failed`; if it fails, the record stays `stopping` and the operation fails `LEASE_NOT_GONE`. |
 | `foreign` | leave it alone; a fresh lease is removed, a restarted lease marked `failed`. |
 | `absent` and the gone barrier passes | as `foreign`. |
 | otherwise (`own-unregistered`, or the barrier fails) | mark `failed` and keep the record; fail `EMULATOR_BOOT_TIMEOUT` with `details.recover = true`. |
 
+The operation fails `EMULATOR_BOOT_TIMEOUT` in every row unless it says otherwise.
 *Deviation: Python sent SIGTERM to its own launch.*
 
 ### `lease check --lease ID [--serial S] [--avd NAME ...]`
@@ -278,17 +349,19 @@ Refuses unless all hold, checked in this order: the record exists
 (`LEASE_NOT_FOUND`); no conflict; endpoint matches; state `ready`
 (`LEASE_NOT_READY`); `--avd`, when given, names the recorded AVD or any alias of its
 directory (`LEASE_WRONG_DEVICE`); ADB shows the directory running on the recorded
-serial, equal to `--serial` when given (`LEASE_WRONG_DEVICE`); the marker equals the
-lease ID (`LEASE_MARKER_MISMATCH`); the boot ID, read after the marker, equals the
-record's (`LEASE_REBOOTED`); and, sampled after the last device read, the lease has
-not expired (`LEASE_EXPIRED`). Returns `{lease, avd, serial, expiresAt}`.
+serial, equal to `--serial` when given, and the serial's emulator process matches
+the session (`LEASE_WRONG_DEVICE`); the marker equals the lease ID
+(`LEASE_MARKER_MISMATCH`); the boot ID, read after the marker, equals the session's
+(`LEASE_REBOOTED`); and, sampled after the last device read, the lease has not
+expired (`LEASE_EXPIRED`). Returns `{lease, avd, serial, expiresAt}`.
 *Deviation: `--serial` became optional and `--avd` was added.*
 
 ### `lease renew --lease ID [--ttl D]`
 
 Time is sampled inside the lock. Allowed for a `lease` record in any state,
-including expired, until another task reclaims it, and in a conflict. Sets
-`expiresAt = now + ttl`. Idle, reservation and corrupt records: `LEASE_NOT_FOUND`.
+including expired, until another task reclaims it, in a conflict and during
+maintenance. Sets `expiresAt = now + ttl`. Idle, reservation and corrupt records:
+`LEASE_NOT_FOUND`.
 
 ### `lease restart --lease ID`
 
@@ -300,15 +373,15 @@ including expired, until another task reclaims it, and in a conflict. Sets
 | state `stopping` | F |
 | `ours` or `own-registered` | S |
 | `own-unregistered` | refuse `LEASE_NOT_GONE` (`details.recover = true`) |
-| `foreign` | refuse `LEASE_WRONG_DEVICE`, leaving the replacement alone |
+| `foreign` | refuse `LEASE_WRONG_DEVICE`, leaving that emulator alone |
 | `absent` | gone barrier |
 
 A failed barrier keeps the record (as `stopping` when S or F marked it) and fails
-`LEASE_NOT_GONE`. Then the port: keep the recorded port if available; a pinned
-lease fails `LEASE_PORT_BUSY` (stopped, lease kept) rather than move; otherwise
-allocate. Reset to `booting` with a new launch generation (`bootId`,
-`stoppingSince`, `note` cleared), launch, wait and finalize. A failed relaunch
-marks the lease `failed` and keeps it.
+`LEASE_NOT_GONE`. Then the port: keep the recorded port if available under the
+port rule (excluding this record); a pinned lease fails `LEASE_PORT_BUSY`
+(stopped, lease kept) rather than move; otherwise allocate. Reset to `booting` with
+a new launch generation (`session`, `stoppingSince`, `note` cleared), launch, wait
+and finalize. A failed relaunch marks the lease `failed` and keeps it.
 
 ### `lease release --lease ID [--stop]`
 
@@ -317,7 +390,7 @@ marks the lease `failed` and keeps it.
 | endpoint differs | refuse `LEASE_ENDPOINT_MISMATCH` |
 | conflict | refuse `LEASE_CONFLICTING_RECORDS` |
 | state `stopping` | F, then delete (`--stop` is implied: a shutdown under way is finished, never undone) |
-| `ours`, no `--stop` | clear the marker; replace the record with `idle` for this boot |
+| `ours`, no `--stop` | clear the marker; replace the record with `idle` for this session |
 | `ours`, `--stop` | S, then delete |
 | `own-registered` | S, then delete (a launch that never confirmed its boot cannot be handed off) |
 | `own-unregistered` | mark `failed`, keep it, fail `LEASE_NOT_GONE` (`details.recover = true`) |
@@ -332,7 +405,7 @@ emulator does not stop. ADB failures abort the release and keep the lease. Resul
 ### `lease recover --avd NAME`
 
 The operator command for records that cannot clear themselves. It acts on the
-records of the directory of `NAME` (any alias).
+records of the directory of `NAME` (any alias), after reconcile.
 
 Preconditions, per record: a `lease` record with no stale reason refuses
 `LEASE_HELD`; an `ordinary/booting` record before its `deadline` (boot timeout plus
@@ -341,47 +414,49 @@ its file path (the operator inspects and deletes it). No records: `LEASE_NOT_FOU
 
 Then, for each record:
 
-1. If its device state is `ours` or `own-registered`, or it is an `idle` or adopted
-   lease whose serial runs its boot ID: run the held console `kill`.
-2. Else if `own-unregistered`: re-verify identity immediately before signaling (the
-   PID exists with the recorded start time to the microsecond, and the recorded
-   process group still has members). If it matches, send SIGTERM to the process
-   group, wait up to 20 s for the barrier, then send SIGKILL to the group if the
-   identity still matches, and wait again. If it does not match, send nothing.
-3. Else if `foreign`: discard ownership of that record (as release does).
-4. `sdk/writing`: holding the lock proves no inheritor of the writer's section lives;
-   when its process group is empty, reconcile the AVD files (delete: directory and
-   `.ini` absent or both present; create/replace/storage: both present and
-   parseable), then delete the record.
-5. Delete the record if it passes the gone barrier with recover's waivers: item 3
-   (containment) is waived, and item 2 is waived when the recorded PID with its
-   start time no longer exists (remaining group members are reported in
+1. If its device state is `foreign` and it is not `stopping`: discard ownership (as
+   release does) and go to the next record.
+2. Otherwise, unless it is `sdk/writing`, mark it `stopping` before any further
+   step: a `lease` or `ordinary` record keeps its kind and fields; an `idle` record
+   is replaced by an `ordinary/stopping` record with the same serial and session.
+3. If its device state is `ours` or `own-registered` (for a record without a
+   launch: the device is in its session): run the held console `kill`.
+4. Else if `own-unregistered`: re-verify immediately before signaling (the PID
+   matches the recorded process identity, and the recorded process group still has
+   members). If it matches, send SIGTERM to the process group, wait up to 20 s for
+   the barrier, then send SIGKILL to the group if the identity still matches, and
+   wait again. If it does not match, send nothing.
+5. `sdk/writing` that reconcile kept because its files are inconsistent: delete the
+   record and report the inconsistency in `details.inconsistent`.
+6. Delete the record if it passes the gone barrier with recover's waivers: item 3
+   (containment) is waived, and item 2 is waived when the recorded PID no longer
+   matches its process identity (remaining group members are reported in
    `details.groupMembers`, since the group ID may have been reused). Otherwise keep
-   it and fail `LEASE_NOT_GONE`.
+   it (`stopping`) and fail `LEASE_NOT_GONE`.
 
-If records remain afterwards and more than one record remains, fail
-`LEASE_CONFLICTING_RECORDS` listing their files.
+If more than one record remains afterwards, fail `LEASE_CONFLICTING_RECORDS`
+listing their files.
 
 Residual risk, documented in the CLI help: a recorded identity can match a reused
 PID only if the start time also matches to the microsecond.
 
 ### `lease status`
 
-Display data only, taken in one lock section. Per AVD name: aliases, API, form,
-Play Store, serial, state (below), holder, record file(s), stale reason; plus
-records for AVDs this host no longer defines, the root, the endpoint and the
-maintenance switch. Failure is an error, never an empty fleet.
+Display data only, taken in one lock section without reconcile. Per AVD name:
+aliases, API, form, Play Store, serial, state (below), holder, record file(s),
+stale reason; plus records for AVDs this host no longer defines, the root, the
+endpoint and the maintenance switch. Failure is an error, never an empty fleet.
 
 | Situation | State |
 | --- | --- |
 | conflict or a corrupt record | `corrupt` |
-| live `lease` record | `leased` |
 | `lease/stopping` or `ordinary/stopping` | `stopping` |
-| stale `lease` record (except `stopping`) | `stale` |
-| `idle` record and its boot still runs on its serial | `idle` |
+| live `lease` record | `leased` |
+| stale `lease` record | `stale` |
+| `idle` record and the device is in its session | `idle` |
 | `ordinary/booting`, `ordinary/failed`, `sdk/writing` | `reserved` |
-| no record (or an idle record whose boot is gone), running | `unleased-running` |
-| no record (or an idle record whose boot is gone), not running | `free` |
+| no record (or an idle record whose session is gone), running | `unleased-running` |
+| no record (or an idle record whose session is gone), not running | `free` |
 
 ### `lease maintenance on [--require-empty] | off | status`
 
@@ -390,21 +465,25 @@ refuses `LEASE_NOT_EMPTY` if any record exists, checked in the same lock section
 for the rollback procedure. `off` removes it; `status` reports it. Fresh roots
 start with maintenance off.
 
-### Guarded ordinary start (`start NAME --mode quick|cold|wipe`)
+### Guarded ordinary start (`start NAME [--mode cold|quick|wipe]`)
 
 | Records of the directory | Emulator | Result |
 | --- | --- | --- |
 | conflict, corrupt | any | refuse `LEASE_CONFLICTING_RECORDS` / `LEASE_CORRUPT_RECORD` |
-| `lease` (any state) | any | refuse `LEASE_HELD` (use `lease restart`/`lease acquire`) |
-| `idle` | its boot runs on its serial | return that serial with `started: false`, and remove the idle record (the emulator is now in unleased use) |
-| `ordinary/stopping` | after F, gone barrier passes | remove it; continue as "none, not running" |
-| `sdk/writing` with an empty group | any | reconcile and remove it; continue |
+| `lease` (any state) | any | refuse `LEASE_HELD` (use `start NAME --lease ID`) |
+| `idle` | the device is in its session | return that serial with `started: false`, and remove the idle record (the emulator is now in unleased use) |
+| `idle` (left by reconcile) | otherwise | treat as "none"; the idle record is removed after the successor is written |
 | any other record | any | refuse `LEASE_RESERVED` |
-| none or stale `idle` | ADB lists it | return the existing serial with `started: false` |
-| none or stale `idle` | running, ADB does not list it | refuse `EMULATOR_ALREADY_RUNNING` ("starting or stopping; retry") |
-| none or stale `idle` | not running | allocate a port, write `ordinary/booting` (successor first, then remove a stale idle record), launch, wait unlocked for registration. Then (continuation section): if the record is still the same generation, remove it; if it is gone, succeed only if own launch is registered by the launch handle's identity. Boot completion is awaited after that. Registration timeout (continuation section, same generation): `own-registered`: S, then remove; `foreign`, or `absent` with the barrier passing: remove; otherwise mark `ordinary/failed` and keep it. Fail `EMULATOR_START_FAILED` (`details.recover = true` when kept). |
+| none | ADB lists it | return the existing serial with `started: false` |
+| none | running, ADB does not list it | refuse `EMULATOR_ALREADY_RUNNING` ("starting or stopping; retry") |
+| none | not running | allocate a port, write `ordinary/booting`, launch, wait unlocked for registration. Then (continuation section): if the record is still the same generation, remove it; if it is gone, succeed only if own launch is registered by the launch handle's identity. Boot completion is awaited after that. Registration timeout (continuation section, same generation): `own-registered`: S, then remove (if the barrier fails, the record stays `ordinary/stopping`); `foreign`, or `absent` with the barrier passing: remove; otherwise mark `ordinary/failed` and keep it. Fail `EMULATOR_START_FAILED` (`details.recover = true` when kept). |
 
-`start NAME --lease ID` on a stopped leased AVD is `lease restart`.
+`start NAME --lease ID` acts on that lease, after the checks `lease restart` makes
+for expiry, endpoint and conflict, and only when the lease's directory is the
+directory of `NAME` (else `LEASE_WRONG_DEVICE`): if its device state is `ours`, it
+returns the lease's serial with `started: false`; if it is `absent`, it is `lease
+restart`; any other state refuses as `lease restart` would, or `LEASE_NOT_READY`
+for `ours`/`own-registered` records that are not `ready`.
 
 ### Guarded ordinary stop (`stop --serial S`)
 
@@ -414,56 +493,67 @@ Resolve the directory under the lock through `emu avd name` on `S`
 | Records of the directory | Result |
 | --- | --- |
 | conflict, corrupt | refuse |
-| `lease` (any state) | refuse `LEASE_HELD` (`stop --lease ID` is `lease release --stop`) |
-| none or `idle` | read the boot ID; write `ordinary/stopping` with serial and boot ID (successor first, then remove the idle record), held console `kill`, gone barrier, delete. On timeout keep `ordinary/stopping` (it blocks every start until F passes the barrier) and fail `LEASE_NOT_GONE`. |
-| `ordinary/stopping` | F, then delete |
-| other reservation | refuse `LEASE_RESERVED` |
+| `lease` (any state) | refuse `LEASE_HELD` (use `stop --serial S --lease ID`) |
+| none or `idle` | read the session of `S`; write `ordinary/stopping` with serial and session (successor first, then remove the idle record), held console `kill`, gone barrier, delete. On timeout keep `ordinary/stopping` (it blocks every start until F passes the barrier) and fail `LEASE_NOT_GONE`. |
+| other reservation (left by reconcile) | refuse `LEASE_RESERVED` |
 
-### Guarded SDK mutations (create, replace, delete, storage)
+`stop --serial S --lease ID` is `lease release --stop`, and refuses
+`LEASE_WRONG_DEVICE` unless `S` is the lease's serial.
+
+### Guarded SDK mutations (create, replace, delete)
 
 SDK downloads and license acceptance happen before locking and are revalidated
 before the mutation. "Running" is the classification above (ADB **and** `ps`).
+Only these `avdmanager` operations write `sdk` records.
 
 | Records of the name and directory | Result |
 | --- | --- |
 | conflict, corrupt | refuse |
 | `lease` | refuse `LEASE_HELD`; leased delete, replace and wipe-and-start are refused in the first release |
-| `sdk/writing` with an empty group | reconcile and remove it; continue |
-| other reservation | refuse `LEASE_RESERVED` |
+| other record (left by reconcile, except a removable `idle`) | refuse `LEASE_RESERVED` |
 | any, running | refuse `EMULATOR_ALREADY_RUNNING` |
-| none or stale `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command (the record stores helper and child identity and process group before permission), wait for exit, reconcile files, remove the record. If Node dies, the record stays until the next operation or `lease recover` proves the writer gone. |
+| none or `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command (the record stores helper and child identities and process group before permission), wait for exit, reconcile files, remove the record. If Node dies, the record stays until R4 or `lease recover` proves the writer gone. |
 
 `create` also checks the new name: an existing record or AVD with that name, or a
 directory another AVD uses, refuses.
 
+### Storage edits
+
+`storage` (data partition size) is an in-process edit of the AVD's `config.ini`
+inside one lock section: reconcile; refuse on a conflict, a corrupt record, any
+`lease` (`LEASE_HELD`) or other remaining record (`LEASE_RESERVED`), or if the
+directory is running (`EMULATOR_ALREADY_RUNNING`); then write the file atomically
+(temporary file, `fsync`, `rename`). It writes no record.
+
 ### Pinned targets and guarded settings writes
 
-A pinned target is `{avd, path, serial, bootId, authority}`:
+A pinned target is `{avd, path, serial, session, authority}`:
 
 | Issued from | Authority and issue checks |
 | --- | --- |
-| a launch handle from a guarded ordinary start | `unleased`. The directory has no record, and own launch is registered by the handle's identity (PID, start time, process group) on the handle's serial. The boot ID is read and pinned. A superseded or unidentifiable launch refuses `LEASE_TARGET_CHANGED`. |
-| a lease ID | `lease`. The record is `ready`, not expired, endpoint matches, and the device check of `lease check` passes. |
-| a serial (provisioning of an existing boot) | `unleased`. The directory has no record and ADB lists it on that serial. The boot ID is read and pinned at selection. |
+| a launch handle from a guarded ordinary start | `unleased`. The directory has no record, and own launch is registered by the handle's identity (PID, start time, process group) on the handle's serial. The session is read and pinned. A superseded or unidentifiable launch refuses `LEASE_TARGET_CHANGED`. |
+| a lease ID | `lease`. The record is `ready`, not expired, endpoint matches, and the device check of `lease check` passes. The lease's session is pinned. |
+| a serial (provisioning of an existing boot) | `unleased`. The directory has no record and ADB lists it on that serial. The session is read and pinned at selection. |
 
 Each write, under the lock: the authority still holds (lease: same ID, `ready`, not
-expired; unleased: the directory still has no record), ADB shows the directory on
-the pinned serial, and the boot ID equals the pinned one. Then the write runs as a
-held command through the held device client. Any mismatch refuses
-`LEASE_TARGET_CHANGED`, and the target is not reused.
+expired; unleased: the directory still has no record; a handle-issued target also
+rechecks that the handle's launch process identity still matches), and the device
+is in the pinned session. Then the write runs as a held command through the held
+device client. Any mismatch refuses `LEASE_TARGET_CHANGED`, and the target is not
+reused.
 
 ## Documented limits
 
 - Outside actors (tools ignoring leases, the user) can reboot or kill an emulator.
-  Checks detect a changed boot; nothing prevents it. An outside tool can also start
-  an emulator between a check and a device command in the same section.
+  Checks detect a changed session; nothing prevents it. An outside tool can also
+  start an emulator between a check and a device command in the same section.
 - An ADB command already dispatched by a killed CLI outside the package may still
   finish. Held commands keep the lock until they exit.
 - Work already dispatched by a holder when its lease changes is not recalled.
 - A descendant that both closes the inherited lock descriptor and leaves its
   process group escapes the SDK-writer and held-command detection.
 - A process group ID can be reused after its leader exits; `own-registered` also
-  requires the AVD's own `-port` process in that group, and recover reports, rather
+  requires the serial's emulator process in that group, and recover reports, rather
   than trusts, group members once the leader identity is gone.
 
 ## Deviations from the Python reference
@@ -474,15 +564,18 @@ held command through the held device client. Any mismatch refuses
 2. Idle handoff checks the endpoint.
 3. Idle and adopted boots carry no launch identity and are recovered through the
    guest or by the operator.
-4. Every record operation refuses an endpoint mismatch, and remote endpoints are
-   refused.
+4. Every operation that touches the device refuses an endpoint mismatch, and remote
+   endpoints are refused. `lease renew` does not check the endpoint.
 5. Interrupted `stopping` is preserved and finished through F.
 6. Own launches are identified by persisted process identity (PID, microsecond start
-   time, process group) rather than by `ps` command line alone.
+   time, process group) rather than by `ps` command line alone, and a session is a
+   boot ID plus the emulator process identity, so a snapshot restore is not taken
+   for the recorded boot.
 7. Finalization reads the boot ID before and after the marker write.
 8. AVD home resolution honors `ANDROID_AVD_HOME`, then `ANDROID_USER_HOME/avd`, then
    `~/.android/avd`, for discovery and SDK execution alike.
-9. Ordinary starts, ordinary stops and SDK mutations write reservations.
+9. Ordinary starts, ordinary stops and SDK mutations write reservations, and every
+   operation reconciles leftover records first.
 10. No automatic host signals: boot timeouts, restarts and releases of an
     unregistered launch keep the record for `lease recover` instead of SIGTERM.
 11. Every launch goes through `lease-helper launch` with a persisted identity and
@@ -492,3 +585,6 @@ held command through the held device client. Any mismatch refuses
     directory blocks it).
 14. The marker path is `/data/local/tmp/androperator-lease` (Python:
     `/data/local/tmp/redux-lease`).
+15. The owner label variable is `ANDROPERATOR_LEASE_OWNER` (Python:
+    `EMULATOR_LEASE_OWNER`).
+16. Ports are allocated by an explicit rule that also probes the host with a bind.
