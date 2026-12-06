@@ -57,6 +57,7 @@ interface LeaseFields {
   acquiredAt: string;
   expiresAt: string;
   pinned: boolean;
+  replaces: string | null;
 }
 
 export type LeaseRecord = Base & Placed & LeaseFields & { kind: "lease"; launch: Launch | null } & (
@@ -68,7 +69,7 @@ export type LeaseRecord = Base & Placed & LeaseFields & { kind: "lease"; launch:
 
 export type IdleRecord = Base & Placed & { kind: "idle"; state: "idle"; session: Session; releasedBy: string };
 
-export type OrdinaryRecord = Base & Placed & { kind: "ordinary" } & (
+export type OrdinaryRecord = Base & Placed & { kind: "ordinary"; replaces: string | null } & (
   | { state: "booting"; session: null; launch: Launch; deadline: string }
   | { state: "stopping"; session: Session | null; launch: Launch | null; stoppingSince: string; deadline?: string }
   | { state: "failed"; session: null; launch: Launch; deadline: string }
@@ -185,7 +186,7 @@ function owner(value: unknown): Owner {
 
 const BASE = ["schema", "kind", "id", "avd", "path", "state", "endpoint", "note", "createdAt", "updatedAt"];
 const PLACED = ["serial", "port"];
-const LEASE = ["owner", "purpose", "acquiredAt", "expiresAt", "pinned", "launch", "session"];
+const LEASE = ["owner", "purpose", "acquiredAt", "expiresAt", "pinned", "replaces", "launch", "session"];
 
 /** Field sets per kind/state: the spec's table, as the exact keys each record carries. */
 function expectedKeys(kind: string, state: string, v: Obj): string[] | null {
@@ -196,9 +197,9 @@ function expectedKeys(kind: string, state: string, v: Obj): string[] | null {
     case "lease/failed": return [...BASE, ...PLACED, ...LEASE];
     case "idle/idle": return [...BASE, ...PLACED, "session", "releasedBy"];
     case "ordinary/booting":
-    case "ordinary/failed": return [...BASE, ...PLACED, "session", "launch", "deadline"];
+    case "ordinary/failed": return [...BASE, ...PLACED, "session", "launch", "deadline", "replaces"];
     case "ordinary/stopping":
-      return [...BASE, ...PLACED, "session", "launch", "stoppingSince", ...(v.launch !== null && v.launch !== undefined ? ["deadline"] : [])];
+      return [...BASE, ...PLACED, "session", "launch", "stoppingSince", "replaces", ...(v.launch !== null && v.launch !== undefined ? ["deadline"] : [])];
     case "sdk/writing": return [...BASE, "operation", "name", "helper", "child", "pgid"];
     default: return null;
   }
@@ -229,6 +230,9 @@ export function parseRecord(text: string, name: string, file: string): LeaseFile
       const match = SERIAL.exec(str(v.serial, "serial"));
       if (match === null) bad("serial must be emulator-<port>");
       int(v.port, "port", 1);
+    }
+    if (kind === "lease" || kind === "ordinary") {
+      if (v.replaces !== null) str(v.replaces, "replaces");
     }
     if (kind === "lease") {
       owner(v.owner);

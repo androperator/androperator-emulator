@@ -103,12 +103,6 @@ export class Observation {
     return names;
   }
 
-  static portArg(args: string): number | null {
-    const words = args.split(/\s+/);
-    const index = words.indexOf("-port");
-    return index >= 0 && /^\d+$/.test(words[index + 1] ?? "") ? Number(words[index + 1]) : null;
-  }
-
   /** Names that count for a directory: its aliases plus the filed names of its records. */
   namesFor(path: string, records: LeaseFileRecord[]): Set<string> {
     return new Set([...this.aliases(path), ...records.filter((r) => r.path === path).map((r) => r.avd)]);
@@ -125,16 +119,23 @@ export class Observation {
   }
 
   /**
-   * The emulator process serving `serial` for `path`: the one process whose arguments
-   * name the AVD and `-port P`. Throws "cannot tell" when there is none or several.
+   * The emulator process serving `serial` for `path`: the process listening on the
+   * console port, whose arguments name the AVD. Throws "cannot tell" otherwise.
    */
   async emulatorProcess(serial: string, path: string, records: LeaseFileRecord[]): Promise<PsEntry & { identity: ProcessIdentity }> {
-    const port = portOfSerial(serial);
+    const port = portOfSerial(serial)!;
+    let pids: number[];
+    try {
+      pids = [...new Set(await this.host.listeners(port))];
+    } catch (error) {
+      cannotTell(`lsof failed: ${(error as Error).message}`, { serial });
+    }
     const names = this.namesFor(path, records);
-    const candidates = (await this.ps()).filter((entry) =>
-      Observation.portArg(entry.args) === port && Observation.avdArgs(entry.args).some((name) => names.has(name)));
-    if (candidates.length !== 1) {
-      cannotTell(`Cannot tell which process serves ${serial} (${candidates.length} candidates)`, { serial, candidates: candidates.map((c) => c.pid) });
+    const table = await this.ps();
+    const candidates = pids.map((pid) => table.find((entry) => entry.pid === pid))
+      .filter((entry): entry is PsEntry => entry !== undefined && Observation.avdArgs(entry.args).some((name) => names.has(name)));
+    if (pids.length !== 1 || candidates.length !== 1) {
+      cannotTell(`Cannot tell which process serves ${serial}`, { serial, listeners: pids });
     }
     const info = await this.info(candidates[0].pid);
     if (info === null || info === "uninspectable") cannotTell(`Cannot inspect the process serving ${serial}`, { serial, pid: candidates[0].pid });

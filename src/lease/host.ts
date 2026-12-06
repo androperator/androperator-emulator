@@ -86,6 +86,8 @@ export interface LeaseHost {
 
   /** Throws on failure. */
   ps(): Promise<PsEntry[]>;
+  /** PIDs listening on TCP 127.0.0.1:port (the emulator console). Throws on failure. */
+  listeners(port: number): Promise<number[]>;
   procinfo(pids: number[]): Promise<Map<number, ProcInfo | "uninspectable" | null>>;
   signalGroup(pgid: number, signal: "SIGTERM" | "SIGKILL"): void;
 
