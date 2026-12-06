@@ -83,6 +83,7 @@ export type SdkRecord = Base & {
   helper: ProcessIdentity;
   child: ProcessIdentity | null;
   pgid: number;
+  hostBoot: string;
 };
 
 export type LeaseFileRecord = LeaseRecord | IdleRecord | OrdinaryRecord | SdkRecord;
@@ -200,7 +201,7 @@ function expectedKeys(kind: string, state: string, v: Obj): string[] | null {
     case "ordinary/failed": return [...BASE, ...PLACED, "session", "launch", "deadline", "replaces"];
     case "ordinary/stopping":
       return [...BASE, ...PLACED, "session", "launch", "stoppingSince", "replaces", ...(v.launch !== null && v.launch !== undefined ? ["deadline"] : [])];
-    case "sdk/writing": return [...BASE, "operation", "name", "helper", "child", "pgid"];
+    case "sdk/writing": return [...BASE, "operation", "name", "helper", "child", "pgid", "hostBoot"];
     default: return null;
   }
 }
@@ -266,6 +267,7 @@ export function parseRecord(text: string, name: string, file: string): LeaseFile
       identity(v.helper, "helper");
       if (v.child !== null) identity(v.child, "child");
       int(v.pgid, "pgid", 1);
+      str(v.hostBoot, "hostBoot");
     }
     return v as unknown as LeaseFileRecord;
   } catch (error) {

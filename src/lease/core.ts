@@ -89,7 +89,10 @@ export class Section {
     }
     const placed = { ...record, launch } as Placed & { launch: Launch | null };
     if ((record.session === null || record.state === "stopping") && (await this.see.ownLaunchRegistered(placed, records))) return "own-registered";
-    if (await this.see.ownLaunchAlive(launch)) return "own-unregistered";
+    if (await this.see.ownLaunchAlive(launch)) {
+      if (launch!.registered) fail("ADB_QUERY_FAILED", `The emulator for ${record.avd} is registered but not listed right now; retry`, { serial: record.serial });
+      return "own-unregistered";
+    }
     return (await this.see.isRunning(record.path, records)) ? "foreign" : "absent";
   }
 
@@ -176,11 +179,24 @@ export class Section {
     if (launch) {
       const state = await this.deviceState(record);
       kill = state === "ours" || state === "own-registered";
-    } else if (record.session) {
-      try { kill = await this.see.inSession(record.serial, record.path, record.session, this.records); } catch { kill = false; }
+    } else {
+      kill = await this.processMatches(record);
     }
     if (kill) await this.kill(record.serial);
     return this.gone(record);
+  }
+
+  /** A record without a launch whose serial's emulator process is its session's process. No guest read. */
+  async processMatches(record: Placed): Promise<boolean> {
+    if (!record.session) return false;
+    if (!(await this.see.listedFor(record.path)).some((entry) => entry.serial === record.serial)) return false;
+    try {
+      const process = await this.see.emulatorProcess(record.serial, record.path, this.records);
+      return process.identity.pid === record.session.process.pid && process.identity.startSec === record.session.process.startSec
+        && process.identity.startUsec === record.session.process.startUsec;
+    } catch {
+      return false;
+    }
   }
 
   // --- reconcile ------------------------------------------------------------
@@ -195,15 +211,14 @@ export class Section {
       } else if (record.kind === "sdk") {
         if (await this.sdkWriterGone(record) && await sdkFilesConsistent(record)) this.remove(stored);
       } else if (record.kind === "idle") {
-        let current = false;
-        try { current = await this.see.inSession(record.serial, record.path, record.session, this.records); } catch { current = true; }
-        if (!current && !(await this.see.isRunning(record.path, this.records))) this.remove(stored);
+        if (!(await this.see.isRunning(record.path, this.records))) this.remove(stored);
       }
     }
   }
 
   async sdkWriterGone(record: Extract<LeaseFileRecord, { kind: "sdk" }>): Promise<boolean> {
     this.see.refresh();
+    if (record.hostBoot !== (await this.see.hostBoot())) return true;
     if ((await this.see.groupMembers(record.pgid)).length > 0) return false;
     if (await this.see.matches(record.helper)) return false;
     return !(record.child && (await this.see.matches(record.child)));
