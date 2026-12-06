@@ -12,16 +12,19 @@
 // of the launcher and its QEMU binary. Only fingerprint pairs that pass may later join
 // the containment allowlist, together with the launch options they were checked with.
 //
-// Limits: the process table is sampled every 250 ms, and a process is attributed to the
-// launch only by ancestry or, once reparented, by an executable under $SDK/emulator. A
-// short-lived process that leaves the group from outside that directory can go unseen.
+// A process is attributed to the launch if it descends from the launched PID, from any
+// process already attributed, or from a current member of the recorded group, or if it
+// is new and its executable (from lsof, not argv[0]; symlinks resolved) is under
+// $SDK/emulator. Limits: the process table is sampled every 250 ms, so a short-lived
+// process can go unseen, as can a process that leaves the group before it is sampled,
+// is no longer a descendant, and runs an executable outside $SDK/emulator.
 // Another emulator started on this host during the run is counted as a violation and a
 // survivor (a false "not contained"), so run it while no one else is launching emulators.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { runLock, startHandoff } from '../dist/test/fixtures/leaseHelperProcess.js';
 
 const option = (name, fallback) => {
@@ -41,6 +44,29 @@ const launchArgv = [launcher, '-avd', avd, '-port', String(port), '-no-window', 
 const serial = `emulator-${port}`;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+const emulatorDirectory = realpathSync(join(sdk, 'emulator')) + sep;
+const executables = new Map();
+
+/** Records each PID's executable path (the first `txt` entry lsof reports), resolved. */
+function learnExecutables(pids) {
+  const unknown = pids.filter((pid) => !executables.has(pid));
+  if (unknown.length === 0) return;
+  const output = spawnSync('lsof', ['-a', '-d', 'txt', '-Fpn', '-p', unknown.join(',')], { encoding: 'utf8' }).stdout ?? '';
+  let current;
+  for (const line of output.split('\n')) {
+    if (line.startsWith('p')) current = Number(line.slice(1));
+    else if (line.startsWith('n') && current !== undefined && !executables.has(current)) {
+      let path = line.slice(1);
+      try {
+        path = realpathSync(path);
+      } catch {
+        // Keep the reported path if it cannot be resolved.
+      }
+      executables.set(current, path);
+    }
+  }
+  for (const pid of unknown) if (!executables.has(pid)) executables.set(pid, null);
+}
 
 function processes() {
   return spawnSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,comm='], { encoding: 'utf8' }).stdout.split('\n').flatMap((line) => {
@@ -71,23 +97,26 @@ try {
   launch.grant();
   assert((await launch.execError) === '', 'exec failed');
 
-  // A process belongs to the launch if it descends from the launched PID, or is a new
-  // process naming the SDK emulator directory (catches one reparented after leaving).
   const sample = () => {
     const table = processes();
+    const fresh = table.filter(({ pid }) => !before.has(pid));
+    learnExecutables(fresh.map(({ pid }) => pid));
     const byParent = new Map();
     for (const entry of table) byParent.set(entry.ppid, [...(byParent.get(entry.ppid) ?? []), entry]);
-    const descendants = [];
-    const queue = table.filter(({ pid }) => pid === report.pid);
+    const attributed = new Map();
+    const queue = table.filter(({ pid, pgid: group }) => pid === report.pid || seen.has(pid) || group === pgid);
+    queue.push(...fresh.filter(({ pid }) => executables.get(pid)?.startsWith(emulatorDirectory)));
     while (queue.length) {
       const entry = queue.shift();
-      descendants.push(entry);
+      if (attributed.has(entry.pid)) continue;
+      attributed.set(entry.pid, entry);
       queue.push(...(byParent.get(entry.pid) ?? []));
     }
-    const strays = table.filter(({ pid, comm }) => !before.has(pid) && comm.startsWith(join(sdk, 'emulator')));
-    for (const entry of [...descendants, ...strays]) {
-      seen.set(entry.pid, entry);
-      if (entry.pgid !== pgid) violations.set(entry.pid, entry);
+    for (const entry of attributed.values()) {
+      learnExecutables([entry.pid]);
+      const record = { ...entry, executable: executables.get(entry.pid) ?? null };
+      seen.set(entry.pid, record);
+      if (entry.pgid !== pgid) violations.set(entry.pid, record);
     }
   };
   const deadline = Date.now() + bootTimeoutMs;
@@ -105,7 +134,7 @@ try {
     }
     await sleep(250);
   }
-  const qemu = [...seen.values()].find(({ comm }) => /qemu-system-/.test(comm));
+  const qemu = [...seen.values()].find(({ executable }) => /qemu-system-/.test(executable ?? ''));
   execFileSync(adb, ['-s', serial, 'emu', 'kill'], { stdio: 'ignore', timeout: 30_000 });
   const stopDeadline = Date.now() + 90_000;
   while (Date.now() < stopDeadline && processes().some(({ pid, pgid: group }) => group === pgid || seen.has(pid))) {
@@ -121,9 +150,9 @@ try {
     launchArgv,
     emulatorVersion: execFileSync(launcher, ['-version'], { encoding: 'utf8' }).split('\n')[0].trim(),
     launcher: { path: launcher, sha256: sha256(launcher) },
-    qemu: qemu ? { path: qemu.comm, sha256: sha256(qemu.comm) } : null,
+    qemu: qemu ? { path: qemu.executable, sha256: sha256(qemu.executable) } : null,
     booted,
-    processes: [...seen.values()].map(({ pid, pgid: group, comm }) => ({ pid, inGroup: group === pgid, comm })),
+    processes: [...seen.values()].map(({ pid, pgid: group, executable }) => ({ pid, inGroup: group === pgid, executable })),
     violations: [...violations.values()],
     survivors,
     contained: booted && qemu !== undefined && violations.size === 0 && survivors.length === 0,
