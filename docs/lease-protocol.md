@@ -127,7 +127,7 @@ These replace the current `start` and `stop`.
 
 | Command | Data |
 | --- | --- |
-| `start NAME [--mode cold|quick|wipe] [--headless] [--lease ID]` | `{avdName, serial, booted, started}`. `--mode` defaults to `cold` (`-no-snapshot-load -no-boot-anim`, today's boot); `quick` loads the quickboot snapshot. The default remains a window with audio; `--headless` adds `-no-window -no-audio` (as today). `started` is false when the AVD was already running unleased, or, with `--lease`, already running in the lease's session. With `--lease`, a stopped leased AVD is restarted as `lease restart`, and a different AVD refuses `LEASE_WRONG_DEVICE`. |
+| `start NAME [--mode cold|quick|wipe] [--headless] [--lease ID]` (`--mode` is refused with `--lease`: `LEASE_OPTION_REFUSED`) | `{avdName, serial, booted, started}`. `--mode` defaults to `cold` (`-no-snapshot-load -no-boot-anim`, today's boot); `quick` loads the quickboot snapshot. The default remains a window with audio; `--headless` adds `-no-window -no-audio` (as today). `started` is false when the AVD was already running unleased, or, with `--lease`, already running in the lease's session. With `--lease`, a stopped leased AVD is restarted as `lease restart`, and a different AVD refuses `LEASE_WRONG_DEVICE`. |
 | `stop --serial S [--lease ID]` | `{avdName, serial, stopped}`. With `--lease`, it is `lease release --stop`; `S` must be the lease's serial, else `LEASE_WRONG_DEVICE`. |
 
 `create`, `delete` and `storage` keep their arguments and results; on supported
@@ -140,7 +140,9 @@ is today's boot; `quick` is new).
 
 ## Error codes
 
-Existing codes are unchanged. New codes:
+Existing codes are unchanged. When the host cannot tell (ADB, `ps` or `lsof` failed,
+or a device could not be identified), operations fail with the existing
+`ADB_QUERY_FAILED`. New codes:
 
 | Code | Meaning |
 | --- | --- |
@@ -163,7 +165,7 @@ Existing codes are unchanged. New codes:
 | `LEASE_WRONG_DEVICE` | The device is not the leased AVD on the expected serial. |
 | `LEASE_MARKER_MISMATCH` | The device marker names another lease. |
 | `LEASE_REBOOTED` | The device booted again since the lease took it. |
-| `LEASE_BOOT_UNCONFIRMED` | The boot ID could not be read during finalization. |
+| `LEASE_BOOT_UNCONFIRMED` | The device's session (boot ID or serving emulator process) could not be read, during finalization or while classifying a record. |
 | `LEASE_MARKER_FAILED` | The marker could not be written and read back. |
 | `LEASE_HANDOFF_FAILED` | An idle handoff could not complete; the emulator stays idle. |
 | `LEASE_NOT_GONE` | The emulator or a writer is not confirmed gone; the record is kept. `details.recover` is true when `lease recover --avd` is the next step. |
