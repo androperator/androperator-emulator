@@ -73,7 +73,7 @@ function verifyHelper(archive, installed) {
   assert.equal(statSync(installed).mode & 0o777, 0o755, 'Installed helper mode');
   assert.equal(run('lipo', ['-archs', installed]).trim(), 'arm64', 'Helper architectures');
   run('codesign', ['--verify', '--strict', installed]);
-  assert.deepEqual(JSON.parse(run(installed, ['version'])), { ok: true, protocol: 1 });
+  assert.deepEqual(JSON.parse(run(installed, ['version'])), { ok: true, protocol: 2 });
   const lockFile = join(temporary, 'fleet.lock');
   writeFileSync(lockFile, '');
   const fd = openSync(lockFile, 'r+');
