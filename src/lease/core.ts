@@ -80,6 +80,8 @@ export class Section {
     // Fleet-wide reads fail as "cannot tell" (ADB_QUERY_FAILED), not as an unconfirmed boot.
     await this.see.adb();
     await this.see.ps();
+    const placedFirst = { ...record, launch } as Placed & { launch: Launch | null };
+    if (launch && !launch.registered && (await this.see.ownLaunchRegistered(placedFirst, records))) await this.noteRegistered(record);
     if (record.session) {
       try {
         if (await this.see.inSession(record.serial, record.path, record.session, records)) return "ours";
@@ -92,12 +94,28 @@ export class Section {
     }
     const placed = { ...record, launch } as Placed & { launch: Launch | null };
     const registeredNow = await this.see.ownLaunchRegistered(placed, records);
+    if (registeredNow && launch && !launch.registered) await this.noteRegistered(record);
     if ((record.session === null || record.state === "stopping") && registeredNow) return "own-registered";
     if (!registeredNow && (await this.see.ownLaunchAlive(launch))) {
       if (launch!.registered) fail("ADB_QUERY_FAILED", `The emulator for ${record.avd} is registered but not listed right now; retry`, { serial: record.serial });
       return "own-unregistered";
     }
     return (await this.see.isRunning(record.path, records)) ? "foreign" : "absent";
+  }
+
+  /** Sets launch.registered when the serial's emulator process runs the launch's QEMU binary. */
+  async noteRegistered(record: Placed): Promise<void> {
+    const launch = (record as { launch?: Launch | null }).launch;
+    if (!launch || launch.registered) return;
+    const process = await this.see.emulatorProcess(record.serial, record.path, this.records);
+    const info = await this.see.info(process.pid);
+    if (info === null || info === "uninspectable" || info.path !== launch.qemu.path) return;
+    const stored = this.find(record.id);
+    if (!stored) return;
+    const next = structuredClone(stored.record) as Placed & { launch: Launch };
+    next.launch.registered = true;
+    this.write(next);
+    launch.registered = true;
   }
 
   // --- the gone barrier -----------------------------------------------------
@@ -130,7 +148,9 @@ export class Section {
   // --- S and F --------------------------------------------------------------
 
   /** Mark `stopping` (keeping fields); an idle record becomes ordinary/stopping. */
-  markStopping(stored: StoredRecord): StoredRecord {
+  markStopping(given: StoredRecord): StoredRecord {
+    // Always act on the current file: earlier steps of this section may have updated it.
+    const stored = this.find(given.record.id) ?? given;
     const record = stored.record as Placed;
     const now = iso(this.host.now());
     let next: LeaseFileRecord;
@@ -181,8 +201,14 @@ export class Section {
     const launch = "launch" in record ? (record.launch as Launch | null) : null;
     let kill = false;
     if (launch) {
-      const state = await this.deviceState(record);
-      kill = state === "ours" || state === "own-registered";
+      try {
+        const state = await this.deviceState(record);
+        kill = state === "ours" || state === "own-registered";
+      } catch (error) {
+        // Registered but not listed right now: no kill; the barrier decides.
+        if (!isFailure(error, "ADB_QUERY_FAILED")) throw error;
+        kill = false;
+      }
     } else {
       kill = await this.processMatches(record);
     }

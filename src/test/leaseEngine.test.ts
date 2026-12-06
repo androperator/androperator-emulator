@@ -436,6 +436,38 @@ describe("boot timeout and recover", () => {
   });
 });
 
+describe("registration and hung emulators", () => {
+  test("recover escalates to identity-verified signals when a registered launch ignores the console kill", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel", ttlSeconds: 60 });
+    host.emulator(first.serial)!.survivesKill = true;
+    await rejects(engine.release({ lease: first.lease, stop: true }), "LEASE_NOT_GONE");
+    host.advance(6 * 60_000);
+    const recovered = await engine.recover({ avd: "Pixel" });
+    assert.deepEqual(recovered.records[0].signaled, ["SIGTERM"]);
+    assert.equal(records().length, 0);
+  });
+
+  test("a later section records a registration its starter never saw, so a clean stop needs no allowlist", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    const saved = record("Pixel") as Record<string, any>;
+    saved.launch.registered = false;
+    writeFileSync(join(root, "leases", "Pixel.json"), JSON.stringify(saved));
+    assert.equal((await engine.release({ lease: first.lease, stop: true })).stopped, true);
+    assert.equal(records().length, 0);
+  });
+
+  test("an ADB outage over a registered launch changes nothing", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.emulator(first.serial)!.listed = false;
+    await rejects(engine.release({ lease: first.lease }), "ADB_QUERY_FAILED");
+    assert.equal(record("Pixel").state, "ready");
+    assert.equal(host.signals.length, 0);
+  });
+});
+
 describe("maintenance and conflicts", () => {
   test("maintenance blocks new leases but lets holders check and release", async () => {
     host.addAvd("Pixel");
