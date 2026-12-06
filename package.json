@@ -30,8 +30,9 @@
   "license": "Apache-2.0",
   "scripts": {
     "build": "rm -rf dist && tsc",
+    "build:helper": "node scripts/build-helper.mjs",
     "test": "node --test dist/test/*.test.js",
-    "prepack": "npm run build",
+    "prepack": "rm -rf helper && npm run build",
     "release:pack": "node scripts/pack-release.mjs"
   },
   "devDependencies": {

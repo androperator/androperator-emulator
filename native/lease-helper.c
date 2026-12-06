@@ -1,0 +1,293 @@
+/*
+ * lease-helper: the fleet-lock and launch helper for @androperator/emulator leases.
+ *
+ * Node cannot call flock(2), set close-on-exec on an inherited descriptor, or stop a
+ * child between fork and exec. This helper does those few things and nothing else.
+ * Every command writes one JSON object per line and exits with a documented code.
+ *
+ *   lease-helper version
+ *   lease-helper lock   --fd N --timeout-ms T
+ *   lease-helper launch --lock-fd N --report-fd R --permit-fd P --exec-error-fd E -- /abs/program [args...]
+ *   lease-helper hold   --lock-fd N --report-fd R --permit-fd P --exec-error-fd E -- /abs/program [args...]
+ *
+ * Exit codes: 0 success, 1 lock timeout, 2 usage or setup error, 3 permission refused
+ * (parent closed the permit pipe without granting), 127 exec failed. `hold` otherwise
+ * exits with the program's status, or 128 + signal.
+ *
+ * macOS on Apple silicon only; see docs in the package README.
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <libproc.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/proc_info.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define PROTOCOL_VERSION 1
+#define EXIT_TIMEOUT 1
+#define EXIT_USAGE 2
+#define EXIT_REFUSED 3
+#define EXIT_EXEC_FAILED 127
+
+#ifdef LEASE_HELPER_TEST_HOOKS
+/* Test builds stop themselves at a named point so tests can kill them there. */
+static void pause_point(const char *name) {
+    const char *wanted = getenv("LEASE_HELPER_PAUSE");
+    if (wanted != NULL && strcmp(wanted, name) == 0) raise(SIGSTOP);
+}
+#else
+#define pause_point(name) ((void)0)
+#endif
+
+static int write_all(int fd, const char *text) {
+    size_t length = strlen(text);
+    while (length > 0) {
+        ssize_t written = write(fd, text, length);
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        text += written;
+        length -= (size_t)written;
+    }
+    return 0;
+}
+
+static void emit(int fd, const char *json) {
+    char line[512];
+    snprintf(line, sizeof line, "%s\n", json);
+    (void)write_all(fd, line);
+}
+
+static int usage(const char *message) {
+    char json[384];
+    snprintf(json, sizeof json, "{\"ok\":false,\"error\":\"usage\",\"message\":\"%s\"}", message);
+    emit(STDOUT_FILENO, json);
+    return EXIT_USAGE;
+}
+
+static int setup_error(int fd, const char *step, int error) {
+    char json[256];
+    snprintf(json, sizeof json, "{\"ok\":false,\"error\":\"setup\",\"step\":\"%s\",\"errno\":%d}", step, error);
+    emit(fd, json);
+    return EXIT_USAGE;
+}
+
+/* Parse a non-negative decimal integer; -1 on any other input. */
+static long parse_number(const char *text) {
+    if (text == NULL || *text == '\0') return -1;
+    long value = 0;
+    for (const char *c = text; *c; c++) {
+        if (*c < '0' || *c > '9' || value > 100000000L) return -1;
+        value = value * 10 + (*c - '0');
+    }
+    return value;
+}
+
+static int fd_is_open(long fd) {
+    return fd >= 0 && fd <= 1024 && fcntl((int)fd, F_GETFD) != -1;
+}
+
+static int set_cloexec(int fd, int on) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags == -1) return -1;
+    return fcntl(fd, F_SETFD, on ? (flags | FD_CLOEXEC) : (flags & ~FD_CLOEXEC));
+}
+
+/* Mark every open descriptor above stderr close-on-exec, except `keep`. The launched
+ * program then inherits only stdio (and, for `hold`, the lock). */
+static int close_others_on_exec(int keep) {
+    int size = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
+    if (size <= 0) return -1;
+    struct proc_fdinfo *fds = malloc((size_t)size);
+    if (fds == NULL) return -1;
+    size = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, size);
+    int count = size / (int)sizeof(struct proc_fdinfo);
+    int result = 0;
+    for (int i = 0; i < count; i++) {
+        int fd = fds[i].proc_fd;
+        if (fd > STDERR_FILENO && fd != keep && set_cloexec(fd, 1) == -1 && errno != EBADF) result = -1;
+    }
+    free(fds);
+    return result;
+}
+
+/* PID start time from the kernel, the identity Node persists with the PID. */
+static int start_time(pid_t pid, unsigned long long *seconds, unsigned long long *micros) {
+    struct proc_bsdinfo info;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof info) != (int)sizeof info) return -1;
+    *seconds = info.pbi_start_tvsec;
+    *micros = info.pbi_start_tvusec;
+    return 0;
+}
+
+static int report_identity(int fd, const char *role) {
+    unsigned long long seconds, micros;
+    if (start_time(getpid(), &seconds, &micros) != 0) return -1;
+    char json[256];
+    snprintf(json, sizeof json,
+             "{\"ok\":true,\"role\":\"%s\",\"pid\":%d,\"pgid\":%d,\"startSec\":%llu,\"startUsec\":%llu}",
+             role, (int)getpid(), (int)getpgrp(), seconds, micros);
+    emit(fd, json);
+    return 0;
+}
+
+/* Block until the parent grants (one byte) or closes the pipe (refusal). */
+static int await_permission(int fd) {
+    char byte;
+    for (;;) {
+        ssize_t n = read(fd, &byte, 1);
+        if (n == 1) return 1;
+        if (n < 0 && errno == EINTR) continue;
+        return 0;
+    }
+}
+
+static void exec_or_report(int exec_error_fd, char **argv) {
+    /* An ignored SIGPIPE would survive execve; the program gets the default. */
+    signal(SIGPIPE, SIG_DFL);
+    execv(argv[0], argv);
+    char json[160];
+    snprintf(json, sizeof json, "{\"ok\":false,\"error\":\"exec\",\"errno\":%d}", errno);
+    emit(exec_error_fd, json);
+    _exit(EXIT_EXEC_FAILED);
+}
+
+static int command_lock(int argc, char **argv) {
+    long fd = -1, timeout_ms = -1;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--fd") == 0 && i + 1 < argc) fd = parse_number(argv[++i]);
+        else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) timeout_ms = parse_number(argv[++i]);
+        else return usage("lock takes --fd N --timeout-ms T");
+    }
+    if (!fd_is_open(fd) || timeout_ms < 0) return usage("lock needs an open --fd and a --timeout-ms");
+    struct timespec now, deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    for (;;) {
+        if (flock((int)fd, LOCK_EX | LOCK_NB) == 0) {
+            pause_point("lock-acquired");
+            emit(STDOUT_FILENO, "{\"ok\":true}");
+            return 0;
+        }
+        if (errno != EWOULDBLOCK && errno != EINTR) return setup_error(STDOUT_FILENO, "flock", errno);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+            emit(STDOUT_FILENO, "{\"ok\":false,\"error\":\"timeout\"}");
+            return EXIT_TIMEOUT;
+        }
+        struct timespec pause = {0, 10 * 1000000L};
+        nanosleep(&pause, NULL);
+    }
+}
+
+struct handoff {
+    long lock_fd, report_fd, permit_fd, exec_error_fd;
+    char **program;
+};
+
+static int parse_handoff(int argc, char **argv, struct handoff *h) {
+    h->lock_fd = h->report_fd = h->permit_fd = h->exec_error_fd = -1;
+    h->program = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) { h->program = &argv[i + 1]; break; }
+        if (i + 1 >= argc) return -1;
+        long *slot = strcmp(argv[i], "--lock-fd") == 0 ? &h->lock_fd
+                   : strcmp(argv[i], "--report-fd") == 0 ? &h->report_fd
+                   : strcmp(argv[i], "--permit-fd") == 0 ? &h->permit_fd
+                   : strcmp(argv[i], "--exec-error-fd") == 0 ? &h->exec_error_fd : NULL;
+        if (slot == NULL) return -1;
+        *slot = parse_number(argv[++i]);
+    }
+    if (h->program == NULL || h->program[0] == NULL || h->program[0][0] != '/') return -1;
+    long fds[4] = {h->lock_fd, h->report_fd, h->permit_fd, h->exec_error_fd};
+    for (int i = 0; i < 4; i++) {
+        if (!fd_is_open(fds[i]) || fds[i] <= STDERR_FILENO) return -1;
+        for (int j = 0; j < i; j++) if (fds[i] == fds[j]) return -1;
+    }
+    return 0;
+}
+
+#define HANDOFF_USAGE "takes --lock-fd --report-fd --permit-fd --exec-error-fd (distinct, above 2) -- /absolute/program"
+
+/* launch: become the program. The lock is close-on-exec, so it is held until execve
+ * succeeds and never after; the program runs in a new process group led by this PID. */
+static int command_launch(int argc, char **argv) {
+    struct handoff h;
+    if (parse_handoff(argc, argv, &h) != 0) return usage("launch " HANDOFF_USAGE);
+    int report = (int)h.report_fd, permit = (int)h.permit_fd, exec_error = (int)h.exec_error_fd;
+    /* A session leader already leads its own group, and setpgid would fail with EPERM. */
+    if (getpgrp() != getpid() && setpgid(0, 0) != 0) return setup_error(report, "setpgid", errno);
+    if (close_others_on_exec(-1) != 0) return setup_error(report, "cloexec", errno);
+    if (report_identity(report, "launch") != 0) return setup_error(report, "identity", errno);
+    close(report);
+    if (!await_permission(permit)) _exit(EXIT_REFUSED);
+    close(permit);
+    pause_point("launch-before-exec");
+    exec_or_report(exec_error, h.program);
+    return EXIT_EXEC_FAILED;
+}
+
+/* hold: run the program as a child in its own process group. The child and all its
+ * descendants inherit the lock (deliberately not close-on-exec), so the fleet lock stays
+ * held while any of them lives, even after this helper and Node exit. */
+static int command_hold(int argc, char **argv) {
+    struct handoff h;
+    if (parse_handoff(argc, argv, &h) != 0) return usage("hold " HANDOFF_USAGE);
+    int lock = (int)h.lock_fd, report = (int)h.report_fd, permit = (int)h.permit_fd, exec_error = (int)h.exec_error_fd;
+    if (close_others_on_exec(lock) != 0 || set_cloexec(lock, 0) != 0) return setup_error(report, "cloexec", errno);
+    if (report_identity(report, "helper") != 0) return setup_error(report, "identity", errno);
+    pid_t child = fork();
+    if (child < 0) return setup_error(report, "fork", errno);
+    if (child == 0) {
+        if (setpgid(0, 0) != 0) { setup_error(report, "setpgid", errno); _exit(EXIT_USAGE); }
+        if (report_identity(report, "child") != 0) { setup_error(report, "identity", errno); _exit(EXIT_USAGE); }
+        close(report);
+        if (!await_permission(permit)) _exit(EXIT_REFUSED);
+        close(permit);
+        pause_point("hold-before-exec");
+        exec_or_report(exec_error, h.program);
+    }
+    /* Only the child may report an exec error or read the permission. */
+    close(exec_error);
+    close(permit);
+    pause_point("hold-waiting");
+    int status;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) return setup_error(report, "waitpid", errno);
+    }
+    char json[128];
+    if (WIFSIGNALED(status)) {
+        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"signal\":%d}", WTERMSIG(status));
+        emit(report, json);
+        return 128 + WTERMSIG(status);
+    }
+    snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"code\":%d}", WEXITSTATUS(status));
+    emit(report, json);
+    return WEXITSTATUS(status);
+}
+
+int main(int argc, char **argv) {
+    /* A closed report pipe must fail a write, not kill the helper mid-handoff. */
+    signal(SIGPIPE, SIG_IGN);
+    if (argc < 2) return usage("commands: version, lock, launch, hold");
+    if (strcmp(argv[1], "version") == 0 && argc == 2) {
+        char json[96];
+        snprintf(json, sizeof json, "{\"ok\":true,\"protocol\":%d}", PROTOCOL_VERSION);
+        emit(STDOUT_FILENO, json);
+        return 0;
+    }
+    if (strcmp(argv[1], "lock") == 0) return command_lock(argc - 2, argv + 2);
+    if (strcmp(argv[1], "launch") == 0) return command_launch(argc - 2, argv + 2);
+    if (strcmp(argv[1], "hold") == 0) return command_hold(argc - 2, argv + 2);
+    return usage("commands: version, lock, launch, hold");
+}
