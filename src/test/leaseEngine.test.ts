@@ -531,6 +531,32 @@ describe("round 6", () => {
   });
 });
 
+describe("round 7", () => {
+  test("a stop of a hung guest whose kill did not land is finished later by process match", async () => {
+    host.addAvd("Pixel");
+    const emulator = host.runEmulator("Pixel", 5562);
+    emulator.guestOk = false;
+    emulator.survivesKill = true;
+    await rejects(engine.stopOrdinary({ serial: "emulator-5562" }), "LEASE_NOT_GONE");
+    const saved = record("Pixel") as Record<string, any>;
+    assert.equal(saved.session.bootId, null);
+    assert.equal(saved.session.process.pid, emulator.process.pid);
+    emulator.survivesKill = false;
+    const started = await engine.startOrdinary({ name: "Pixel" });
+    assert.equal(started.started, true);
+    assert.equal(host.kills.filter((k) => k === "emulator-5562").length, 2);
+  });
+
+  test("a guarded stop refuses before writing when the serving process cannot be identified", async () => {
+    host.addAvd("Pixel");
+    const emulator = host.runEmulator("Pixel", 5562);
+    host.kill(emulator.process.pid);
+    await rejects(engine.stopOrdinary({ serial: "emulator-5562" }), "ADB_QUERY_FAILED");
+    assert.equal(records().length, 0);
+    assert.equal(host.kills.length, 0);
+  });
+});
+
 describe("maintenance and conflicts", () => {
   test("maintenance blocks new leases but lets holders check and release", async () => {
     host.addAvd("Pixel");

@@ -378,6 +378,7 @@ export class LeaseEngine {
       try {
         const listed = await s.see.listedFor(record.path);
         if (!listed.some((entry) => entry.serial === record.serial)) return giveUp("LEASE_BOOT_UNCONFIRMED", `${record.serial} does not run ${record.avd}`);
+        if (record.launch && !(await s.see.ownLaunchRegistered(record, s.records))) return giveUp("LEASE_BOOT_UNCONFIRMED", `${record.serial} is not served by this lease's launch`);
         const before = await s.see.bootId(record.serial);
         const write = await this.host.shell(record.serial, `echo ${id} > ${MARKER} && cat ${MARKER}`);
         if (write.exitCode !== 0 || write.stdout.trim() !== id) return giveUp("LEASE_MARKER_FAILED", `Could not write the lease marker on ${record.serial}`);
@@ -876,8 +877,11 @@ export class LeaseEngine {
       const record = stored?.record;
       if (record?.kind === "lease") fail("LEASE_HELD", `${record.avd} is leased; use stop --serial ${request.serial} --lease ID`, { lease: record.id });
       if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${record.avd} is reserved`, { record: record.id });
-      let session: Session | null = null;
-      try { session = await s.readSession(request.serial, path); } catch { session = null; }
+      // Identify the serving process without a guest read; refuse before writing if we cannot.
+      const process = await s.see.emulatorProcess(request.serial, path, s.records);
+      let bootId: string | null = null;
+      try { bootId = await s.see.bootId(request.serial); } catch { bootId = null; }
+      const session: Session = { bootId, process: process.identity };
       const now = this.host.now();
       const stopping: LeaseFileRecord = {
         schema: 2, kind: "ordinary", id: `res-${this.host.randomHex()}`, avd: listed.name, path, state: "stopping",

@@ -7,7 +7,8 @@ export interface ProcessIdentity {
 }
 
 export interface Session {
-  bootId: string;
+  /** Null only on ordinary/stopping, when the guest could not be read. */
+  bootId: string | null;
   process: ProcessIdentity;
 }
 
@@ -143,10 +144,10 @@ function identity(value: unknown, what: string): ProcessIdentity {
   return v as unknown as ProcessIdentity;
 }
 
-function session(value: unknown, what: string): Session {
+function session(value: unknown, what: string, allowNullBoot = false): Session {
   const v = object(value, what);
   exactKeys(v, ["bootId", "process"], what);
-  str(v.bootId, `${what}.bootId`);
+  if (!(allowNullBoot && v.bootId === null)) str(v.bootId, `${what}.bootId`);
   identity(v.process, `${what}.process`);
   return v as unknown as Session;
 }
@@ -253,7 +254,7 @@ export function parseRecord(text: string, name: string, file: string): LeaseFile
       if (!HEX8.test(str(v.releasedBy, "releasedBy"))) bad("releasedBy must be a lease ID");
     } else if (kind === "ordinary") {
       if (state === "stopping") {
-        if (v.session !== null) session(v.session, "session");
+        if (v.session !== null) session(v.session, "session", true);
         if (v.launch !== null) { launch(v.launch); time(v.deadline, "deadline"); }
         time(v.stoppingSince, "stoppingSince");
       } else {
@@ -286,5 +287,5 @@ export function sameIdentity(a: ProcessIdentity | null | undefined, b: ProcessId
 }
 
 export function sameSession(a: Session | null | undefined, b: Session | null | undefined): boolean {
-  return a != null && b != null && a.bootId === b.bootId && sameIdentity(a.process, b.process);
+  return a != null && b != null && a.bootId !== null && a.bootId === b.bootId && sameIdentity(a.process, b.process);
 }

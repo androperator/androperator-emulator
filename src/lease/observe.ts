@@ -167,6 +167,7 @@ export class Observation {
 
   /** Is the device on `serial` in `session` right now? "Cannot tell" throws. */
   async inSession(serial: string, path: string, session: Session, records: LeaseFileRecord[]): Promise<boolean> {
+    if (session.bootId === null) return false;
     if (!(await this.listedFor(path)).some((entry) => entry.serial === serial)) return false;
     const process = await this.emulatorProcess(serial, path, records);
     if (!sameIdentity(process.identity, session.process)) return false;
