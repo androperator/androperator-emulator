@@ -60,7 +60,10 @@ Lease fields are `owner {label, worktree, host}`, `purpose`, `acquiredAt`,
 `expiresAt`, `pinned` and `replaces`. `lease` and `ordinary` records carry
 `replaces`: the ID of the record this one replaced when it was written (an idle or
 stale record filed under another name), or null. `session` is `{bootId, process}` for the record's
-`serial`.
+`serial`. Only `ordinary/stopping` may
+carry `bootId: null` (the guest could not be read when a guarded stop began); its
+`process` is still required, and it counts only for [process match](#process-match),
+never as being in the session.
 
 `launch` is `{id, mode, pid, pgid, startSec, startUsec, hostBoot, launcher {path,
 sha256}, qemu {path, sha256}, options, log, phase, registered}`.
@@ -93,7 +96,9 @@ never none. An unreadable `leases/` directory is an error, never an empty fleet.
    leaves the newer record and its emulator alone.
 2. Work that drops the lock (registration and boot waits) rechecks the generation
    when it takes the lock again.
-3. `ready` is written only from `booting`, only after the boot ID is read, the
+3. `ready` is written only from `booting`, only after the expected serial is
+   confirmed to list the directory (for a launched boot: own launch registered), the
+   boot ID is read, the
    marker is written and read back, the boot ID is read again and matches, and the
    emulator process identity is read; the session is recorded with it.
 4. `stopping` is written before any shutdown is dispatched and before any signal,
@@ -360,8 +365,10 @@ launch; a handoff sets `expected` to the idle record's session. Finalize.
 is never revived: a `stopping` record is finished with F (removed only if the
 barrier passes), a `failed` record is left alone, and the operation fails
 `LEASE_NOT_READY`. Read the boot ID
-on the expected serial (for an adoption, the serial must still list the directory);
-write and read back the marker; read the boot ID again (*deviation: Python read it
+on the expected serial, which must still list the directory (every boot; for a
+launched boot, own launch must also be registered, so a different emulator that took
+the port is never marked; otherwise the lease is marked `failed` with
+`LEASE_BOOT_UNCONFIRMED` before any guest write); write and read back the marker; read the boot ID again (*deviation: Python read it
 only before the marker*); read the serial's emulator process identity. For a
 handoff, the boot ID and process must equal `expected`. On a mismatch or failure, a
 handoff writes a fresh `idle` record for `expected` when the device is still in
@@ -554,7 +561,7 @@ Resolve the directory under the lock through `emu avd name` on `S`
 | --- | --- |
 | conflict, corrupt | refuse |
 | `lease` (any state) | refuse `LEASE_HELD` (use `stop --serial S --lease ID`) |
-| none or `idle` | read the session of `S` (null when the boot ID cannot be read, for a hung or still booting guest); write `ordinary/stopping` with serial and session (successor first, then remove the idle record), held console `kill`, gone barrier, delete. On timeout keep `ordinary/stopping` (it blocks every start until F passes the barrier) and fail `LEASE_NOT_GONE`. |
+| none or `idle` | identify the emulator process of `S` (no guest read; if it cannot be identified, refuse `ADB_QUERY_FAILED` before writing anything) and read the boot ID (null when it cannot be read, for a hung or still booting guest); write `ordinary/stopping` with serial and session `{bootId, process}` (successor first, then remove the idle record), held console `kill`, gone barrier, delete. On timeout keep `ordinary/stopping` (it blocks every start until F passes the barrier) and fail `LEASE_NOT_GONE`. |
 | other reservation (left by reconcile) | refuse `LEASE_RESERVED` |
 
 `stop --serial S --lease ID` is `lease release --stop`, and refuses
