@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/proc.h>
 #include <sys/proc_info.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -339,6 +340,36 @@ static int wait_for(pid_t child, long ms) {
     }
 }
 
+/* Counts live members of `pgid` other than `leader` (zombies hold no descriptors). */
+static int live_members(pid_t pgid, pid_t leader) {
+    pid_t pids[256];
+    int bytes = proc_listpgrppids(pgid, pids, (int)sizeof pids);
+    if (bytes < 0) return -1;
+    int count = 0;
+    for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
+        if (pids[i] == 0 || pids[i] == leader) continue;
+        struct proc_bsdinfo info;
+        if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, (int)sizeof info) == (int)sizeof info && info.pbi_status == SZOMB) continue;
+        count++;
+    }
+    return count;
+}
+
+/* Sends SIGKILL to the group until no live member but the (unreaped) leader remains, for
+ * up to 5 s; a process forked while an earlier signal was delivered could miss it.
+ * Returns the number of members still alive at the end. */
+static int clear_group(pid_t child) {
+    for (int i = 0; i < 500; i++) {
+        killpg(child, SIGKILL);
+        int left = live_members(child, child);
+        if (left == 0) return 0;
+        struct timespec pause = {0, 10 * 1000000L};
+        nanosleep(&pause, NULL);
+        if (i == 499) return left < 0 ? 0 : left;
+    }
+    return 0;
+}
+
 /* hold: run the program as a child in its own process group. The child and all its
  * descendants inherit the lock (deliberately not close-on-exec), so the fleet lock stays
  * held while any of them lives, even after this helper and Node exit. The helper leaves
@@ -394,27 +425,29 @@ static int command_hold(int argc, char **argv) {
          * helper reaps nothing else), so its group ID is still ours: end the group rather
          * than leave it holding the lock with no limit. */
         int saved = errno;
-        killpg(child, SIGKILL);
+        clear_group(child);
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
         return setup_error(report, "waitid", saved);
     }
     /* Members left behind (a descendant of an exited child, or one that ignored SIGTERM)
      * would keep the inherited lock: end them before reaping. */
-    killpg(child, SIGKILL);
+    int survivors = clear_group(child);
     while (waitpid(child, &status, 0) < 0) {
         if (errno != EINTR) return setup_error(report, "waitpid", errno);
     }
+    char extra[48] = "";
+    if (survivors > 0) snprintf(extra, sizeof extra, ",\"groupSurvivors\":%d", survivors);
     if (timed_out) {
-        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"timedOut\":true,\"signal\":%d}", WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"timedOut\":true,\"signal\":%d%s}", WIFSIGNALED(status) ? WTERMSIG(status) : 0, extra);
         emit(report, json);
         return EXIT_HOLD_TIMEOUT;
     }
     if (WIFSIGNALED(status)) {
-        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"signal\":%d}", WTERMSIG(status));
+        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"signal\":%d%s}", WTERMSIG(status), extra);
         emit(report, json);
         return 128 + WTERMSIG(status);
     }
-    snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"code\":%d}", WEXITSTATUS(status));
+    snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"code\":%d%s}", WEXITSTATUS(status), extra);
     emit(report, json);
     return WEXITSTATUS(status);
 }

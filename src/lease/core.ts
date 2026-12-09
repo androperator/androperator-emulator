@@ -271,7 +271,9 @@ export class Section {
   async sdkWriterGone(record: Extract<LeaseFileRecord, { kind: "sdk" }>): Promise<boolean> {
     this.see.refresh();
     if (record.hostBoot !== (await this.see.hostBoot())) return true;
-    if ((await this.see.groupMembers(record.pgid)).length > 0) return false;
+    // Group membership proves nothing here: this section holds the lock, so no process
+    // still holds the writer's inherited lock descriptor. A member left in the group (or
+    // an unrelated process that reused its ID) is reported by recover, not trusted.
     if (await this.see.matches(record.helper)) return false;
     return !(record.child && (await this.see.matches(record.child)));
   }

@@ -839,4 +839,38 @@ describe("engine review round 1", () => {
     host.runEmulator("Pixel", 5556);
     await rejects(engine.pinTarget({ serial: "emulator-5556" }), "LEASE_TARGET_CHANGED");
   });
+
+  test("an SDK writer whose helper and child are gone is gone, even if its group ID was reused", async () => {
+    host.addAvd("Pixel");
+    // Node died during a guarded delete; the helper finished. An unrelated process then
+    // took the child's old PID and leads its own group with that ID.
+    const reused = host.spawnProcess("/usr/libexec/somedaemon", "/usr/libexec/somedaemon");
+    const now = new Date(host.now()).toISOString();
+    writeFileSync(join(root, "leases", "Pixel.json"), JSON.stringify({
+      schema: 2, kind: "sdk", id: "res-0000abcd", avd: "Pixel", path: "/avds/Pixel.avd", state: "writing", endpoint: "tcp:127.0.0.1:5037",
+      note: null, createdAt: now, updatedAt: now, operation: "delete", name: "Pixel",
+      helper: { pid: 999_001, startSec: 1, startUsec: 1 }, child: { pid: reused.pid, startSec: reused.startSec - 5, startUsec: 1 }, pgid: reused.pgid,
+      hostBoot: await host.hostBoot(),
+    }));
+    const lease = await acquire({ avd: "Pixel" });
+    assert.equal(lease.avd, "Pixel");
+  });
+
+  test("an orphan whose launch survives recover's signals is kept as stopping", async () => {
+    host.addAvd("Gone");
+    host.nextLaunch = { registerAfterMs: null };
+    await rejects(acquire({ avd: "Gone", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    host.avdList = [];
+    host.signalsIgnored = true;
+    await rejects(engine.recover({ avd: "Gone" }), "LEASE_NOT_GONE");
+    assert.equal(record("Gone").state, "stopping");
+    assert.ok(host.signals.length > 0);
+  });
+
+  test("an SDK command whose group still has members after hold exits keeps its record", async () => {
+    host.addAvd("Pixel");
+    host.sdkGroupSurvivors = 1;
+    await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]);
+    assert.equal(record("Pixel").kind, "sdk");
+  });
 });

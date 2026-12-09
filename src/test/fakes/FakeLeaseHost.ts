@@ -64,6 +64,10 @@ export class FakeLeaseHost implements LeaseHost {
   procinfoFails = false;
   /** The launch helper fails before reporting the launcher's identity. */
   launchHelperFails = false;
+  /** Group signals are recorded but nothing exits (a process stuck in the kernel). */
+  signalsIgnored = false;
+  /** The SDK command's hold reports members still in its group after its kills. */
+  sdkGroupSurvivors = 0;
   psFails = false;
   /** After a console kill, the emulator lingers offline with a dead console for this long. */
   killLingerMs = 0;
@@ -155,7 +159,7 @@ export class FakeLeaseHost implements LeaseHost {
         if (this.sdkHelperFails) fail("LEASE_HELPER_UNAVAILABLE", "lease-helper hold did not report its identity");
         identified({ pid: 77, startSec: 1, startUsec: 1 }, { pid: 78, startSec: 1, startUsec: 2 }, 77);
         if (this.heldTimesOut) return { ok: false, stdout: "", exitCode: -1, timedOut: true } as HeldResult;
-        return { ok: true, stdout: "", exitCode: 0 } as HeldResult;
+        return { ok: true, stdout: "", exitCode: 0, groupSurvivors: this.sdkGroupSurvivors } as HeldResult;
       },
       launch: async (request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome> => {
         const script = this.nextLaunch;
@@ -232,6 +236,7 @@ export class FakeLeaseHost implements LeaseHost {
 
   signalGroup(pgid: number, signal: "SIGTERM" | "SIGKILL"): void {
     this.signals.push({ pgid, signal });
+    if (this.signalsIgnored) return;
     for (const emulator of this.emulators.filter((e) => e.process.pgid === pgid)) this.emulators = this.emulators.filter((e) => e !== emulator);
     this.processes = this.processes.filter((p) => p.pgid !== pgid);
   }

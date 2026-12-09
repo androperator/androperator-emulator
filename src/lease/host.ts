@@ -51,6 +51,8 @@ export interface HeldResult {
   exitCode: number;
   /** The command reached its time limit (the client's own, or the helper's). */
   timedOut?: boolean;
+  /** Members still alive in the command's group after the helper's kills (normally 0). */
+  groupSurvivors?: number;
 }
 
 export interface Binaries {

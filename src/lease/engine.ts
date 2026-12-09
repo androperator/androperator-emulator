@@ -663,6 +663,7 @@ export class LeaseEngine {
         if (record.kind === "sdk") {
           if (!(await s.sdkWriterGone(record))) { entry.action = "skipped"; entry.code = "LEASE_NOT_GONE"; continue; }
           entry.inconsistent = `${record.operation} of ${record.name} left inconsistent AVD files`;
+          if (record.hostBoot === (await s.see.hostBoot())) entry.groupMembers = await s.see.groupMembers(record.pgid);
           s.remove(original);
           entry.action = "removed";
           continue;
@@ -765,12 +766,15 @@ export class LeaseEngine {
       if (record.kind === "sdk") {
         if (!(await s.sdkWriterGone(record))) { entry.action = "skipped"; entry.code = "LEASE_NOT_GONE"; continue; }
         entry.inconsistent = `${record.operation} of ${record.name} left inconsistent AVD files`;
+        if (record.hostBoot === (await s.see.hostBoot())) entry.groupMembers = await s.see.groupMembers(record.pgid);
         s.remove(stored);
         entry.action = "removed";
         continue;
       }
       const launch = "launch" in record ? (record.launch as Launch | null) : null;
       if (launch && (await s.see.ownLaunchAlive(launch).catch(() => true))) {
+        // Step 2 before step 4: `stopping` is written before any signal.
+        s.markStopping(stored);
         const leader = { pid: launch.pid!, startSec: launch.startSec!, startUsec: launch.startUsec! };
         const verify = async () => { s.see.refresh(); return (await s.identityMatches(leader)) && (await s.see.groupMembers(launch.pgid!)).length > 0; };
         if (await verify()) {
@@ -1052,7 +1056,9 @@ export class LeaseEngine {
         s.replace(stored, sdk);
       });
       // Reconcile the AVD files: an inconsistent result keeps the record for recover to report.
-      if (sdk && (await (this.deps.sdkFilesConsistent ?? (async () => true))(sdk))) s.remove(s.find(sdk.id)!);
+      // Members left in the group after hold's kills may still write: keep the record for
+      // R4 and recover. Otherwise the writer is gone; consistent files remove the record.
+      if (sdk && !result.groupSurvivors && (await (this.deps.sdkFilesConsistent ?? (async () => true))(sdk))) s.remove(s.find(sdk.id)!);
       if (result.timedOut) fail("LEASE_COMMAND_TIMEOUT", `${operation} ${name} reached its time limit and was terminated`, { recover: !!(sdk && s.find(sdk.id)) });
       return result;
     });

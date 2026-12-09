@@ -151,13 +151,14 @@ export class NodeHost implements LeaseHost {
       if (execError.trim()) return { ok: false, stdout: "", exitCode: 127 };
       // The helper's exit report says whether it terminated the command at its time
       // limit; the program's own exit status (which may be any number) does not.
-      if (exit?.timedOut === true) return { ok: false, stdout, exitCode: -1, timedOut: true };
+      const groupSurvivors = typeof exit?.groupSurvivors === "number" ? exit.groupSurvivors : 0;
+      if (exit?.timedOut === true) return { ok: false, stdout, exitCode: -1, timedOut: true, groupSurvivors };
       const line = stdout.trim().split("\n").pop() ?? "";
       try {
         const parsed = JSON.parse(line) as HeldResult;
-        return { ok: parsed.ok === true, stdout: String(parsed.stdout ?? ""), exitCode: Number(parsed.exitCode ?? -1), timedOut: parsed.timedOut === true };
+        return { ok: parsed.ok === true, stdout: String(parsed.stdout ?? ""), exitCode: Number(parsed.exitCode ?? -1), timedOut: parsed.timedOut === true, groupSurvivors };
       } catch {
-        return { ok: h.child.exitCode === 0, stdout, exitCode: h.child.exitCode ?? -1, timedOut: false };
+        return { ok: h.child.exitCode === 0, stdout, exitCode: h.child.exitCode ?? -1, timedOut: false, groupSurvivors };
       }
     };
     return {
