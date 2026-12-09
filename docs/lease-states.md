@@ -123,7 +123,9 @@ never none. An unreadable `leases/` directory is an error, never an empty fleet.
    `lease-helper hold` to its own child's process group: SIGTERM when the held
    command reaches its time limit, and SIGKILL on every exit, before reaping, to end
    any member left behind. The helper is that child's parent and has not reaped it,
-   so neither the PID nor the group can have been reused.
+   so neither the PID nor the group can have been reused. Likewise the package kills
+   its own host-tool children (`ps`, `lsof`, `sysctl`, `lease-helper procinfo`, the
+   `lock` helper) that reach their time limit, before reaping them.
 9. Every device action goes through the record's endpoint. Remote endpoints are
    refused everywhere.
 10. When the records of a directory number more than one, the directory is in
@@ -461,6 +463,18 @@ emulator does not stop. ADB failures abort the release and keep the lease. Resul
 
 The operator command for records that cannot clear themselves. It acts on the
 records of the directory of `NAME` (any alias), after reconcile.
+
+**Orphans.** When `NAME` resolves to no AVD (it was deleted, or a guarded `create`
+never finished), recover acts on the records filed under `NAME` instead (`lease
+status` lists them as `orphans`). There is no directory to reconcile, so each orphan
+is handled on its own, using its filed name as its only alias: an `sdk/writing`
+record whose writer is gone by R4's condition is removed and reported
+`inconsistent`, and one whose writer is not gone is skipped (`LEASE_NOT_GONE`).
+Any other orphan is removed only if the gone barrier passes for it with recover's
+waivers (no ADB-listed emulator's console names it, no `ps` process names it, and
+its own launch is not alive); if its own launch is alive, step 4's identity-verified
+signal path runs first. Otherwise it is kept (`LEASE_NOT_GONE`). Removing orphans
+frees their ports and their name for `create`.
 
 Preconditions, per record: a `lease` record with no stale reason is skipped
 (`LEASE_HELD`); an `ordinary/booting` record before its `deadline` (boot timeout plus
