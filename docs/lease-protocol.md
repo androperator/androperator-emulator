@@ -207,7 +207,10 @@ operations.
 
 `lease-helper hold --timeout-ms T` runs a command as a child in its own process
 group while the fleet lock stays held (helper protocol 2 adds `--timeout-ms`, which
-`hold` requires). If the child has not exited after `T` ms (counted from the fork),
+`hold` requires). Before it reports its identity, the helper starts a new session
+(`setsid`) and ignores SIGHUP, SIGINT and SIGTERM, so a signal sent to Node's process
+group or terminal (Ctrl-C, a closed terminal, a harness stopping Node) does not end
+the helper and with it the time limit. If the child has not exited after `T` ms (counted from the fork),
 the helper sends SIGTERM to the child's process group, waits up to 5 s, then sends
 SIGKILL to the group, reaps the child, reports `{ok: true, role: "exit",
 timedOut: true, signal}` and exits 4. The helper has not reaped the child before

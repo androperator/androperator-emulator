@@ -33,7 +33,7 @@ keeps today's unleased behavior, and `lease` commands fail with
 | Marker | `/data/local/tmp/androperator-lease` on the guest, holding the lease ID. Written with read-back, removed with an on-device compare-and-delete. |
 | Cannot tell | ADB or `ps`/`lsof` failed, or a device or process could not be identified. Unless a rule says otherwise, an operation that cannot tell fails `ADB_QUERY_FAILED` and changes nothing. |
 | Endpoint | The ADB server a record's device actions go through, normalized (see [lease-protocol.md](lease-protocol.md#adb-endpoint)). |
-| Held command | A command run under `lease-helper hold`, so the fleet lock stays held until it and its descendants exit, even if Node dies. Every held command has a time limit the helper enforces (see [lease-protocol.md](lease-protocol.md#held-commands)): at the limit it terminates the command's process group, so no hung command keeps the lock. Device commands are held commands run through the package's held device client, which also exits on its own at a shorter per-command limit; a timed-out device command is "cannot tell". |
+| Held command | A command run under `lease-helper hold`, so the fleet lock stays held until it and its descendants exit, even if Node dies. Every held command has a time limit the helper enforces (see [lease-protocol.md](lease-protocol.md#held-commands)): at the limit it terminates the command's process group, so a hung command does not keep the lock (see [Documented limits](#documented-limits) for the exceptions). Device commands are held commands run through the package's held device client, which also exits on its own at a shorter per-command limit; a timed-out device command is "cannot tell". |
 | Continuation section | A lock section that completes an operation already under way: registration bookkeeping, finalize, boot timeout. |
 
 ## Records
@@ -631,6 +631,11 @@ reused.
 - Work already dispatched by a holder when its lease changes is not recalled.
 - A descendant that both closes the inherited lock descriptor and leaves its
   process group escapes the SDK-writer and held-command detection.
+- The held-command time limit depends on the helper staying alive. A helper killed
+  with SIGKILL leaves its child running with the lock and no limit, and a
+  descendant that leaves the child's process group but keeps the lock descriptor is
+  not reached by the helper's group signals. Either keeps the lock until it exits;
+  `details.holders` on `LEASE_LOCK_TIMEOUT` names it for the operator.
 - A process group ID can be reused after its leader exits; `own-registered` also
   requires the serial's emulator process in that group, and recover reports, rather
   than trusts, group members once the leader identity is gone.
