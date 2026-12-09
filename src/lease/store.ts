@@ -68,6 +68,9 @@ export class LeaseStore {
     } catch (error) {
       fail("LEASE_STORE_ERROR", `Cannot prepare the lease root ${this.root}: ${(error as Error).message}`, { root: this.root });
     }
+    // Leases run only on macOS (createLeaseEngine refuses other platforms); the package's
+    // Linux test runs drive the engine over a simulated host and skip this macOS check.
+    if (process.platform !== "darwin") return;
     let local = false;
     try {
       local = mountIsLocal(execFileSync("/sbin/mount", { encoding: "utf8", timeout: 5_000 }), realpathSync(this.root));

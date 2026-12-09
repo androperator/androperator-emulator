@@ -10,8 +10,10 @@ import { LeaseStore } from "../lease/store.js";
 import type { Endpoint } from "../lease/endpoint.js";
 
 const helper = resolve("build", "lease-helper");
+// The real host needs the native helper, which exists only on macOS arm64.
+const skip = process.platform === "darwin" && process.arch === "arm64" ? false : "the lease helper is macOS arm64 only";
 
-test("a held program that exits 4 itself is not mistaken for the helper's time limit", async () => {
+test("a held program that exits 4 itself is not mistaken for the helper's time limit", { skip }, async () => {
   const root = mkdtempSync(join(tmpdir(), "lease-host-"));
   try {
     const store = new LeaseStore(root);
@@ -24,7 +26,7 @@ test("a held program that exits 4 itself is not mistaken for the helper's time l
   }
 });
 
-test("a held command returns at the helper's exit report, not when an escaped descendant closes stdout", async () => {
+test("a held command returns at the helper's exit report, not when an escaped descendant closes stdout", { skip }, async () => {
   const root = mkdtempSync(join(tmpdir(), "lease-host-"));
   try {
     const store = new LeaseStore(root);
