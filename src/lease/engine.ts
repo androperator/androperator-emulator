@@ -1040,10 +1040,22 @@ export class LeaseEngine {
         await this.reconcile(s, avd.path);
         this.conflictCheck(s, avd.path);
       }
-      const byName = s.fleet.records.find((r) => r.name === name);
-      const stored = (avd ? s.of(avd.path).records[0] : undefined) ?? byName;
+      if (!avd) {
+        // No AVD has this name: records filed under it (or naming it) are orphans, which
+        // only recover's barrier may clear, and a corrupt one is for the operator.
+        if (s.fleet.corrupt.some((c) => c.name === name)) fail("LEASE_CORRUPT_RECORD", `A corrupt record is filed under ${name}`, { name });
+        const orphan = s.fleet.records.find((r) => r.name === name || r.record.avd === name);
+        if (orphan?.record.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { lease: orphan.record.id });
+        if (orphan) fail("LEASE_RESERVED", `${name} has a record; run lease recover`, { record: orphan.record.id, recover: true });
+        // An emulator of that name may still run (deleted while running, or another AVD home).
+        s.see.refresh();
+        if ((await s.see.adb()).some((entry) => entry.name === name) || (await s.see.ps()).some((entry) => Observation.avdArgs(entry.args).includes(name))) {
+          fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
+        }
+      }
+      const stored = avd ? s.of(avd.path).records[0] : undefined;
       const record = stored?.record;
-      if (operation === "create" && (avd || byName)) fail("INVALID_ARGUMENT", `${name} already exists`);
+      if (operation === "create" && avd) fail("INVALID_ARGUMENT", `${name} already exists`);
       if (record?.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { lease: record.id });
       if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} is reserved`, { record: record.id });
       if (avd && (await s.see.isRunning(avd.path, s.records))) fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);

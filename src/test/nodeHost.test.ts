@@ -23,3 +23,19 @@ test("a held program that exits 4 itself is not mistaken for the helper's time l
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a held command returns at the helper's exit report, not when an escaped descendant closes stdout", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lease-host-"));
+  try {
+    const store = new LeaseStore(root);
+    const host = new NodeHost({ helper, store, endpoint: { key: "127.0.0.1:5037", port: 5037 } as unknown as Endpoint, emulatorPath: "/nonexistent", avds: async () => [] });
+    // The descendant leaves the group and closes the inherited lock but keeps stdout open.
+    const script = `perl -e 'use POSIX; setpgid(0,0); POSIX::close(3); sleep 6' & sleep 1; echo '{"ok":true,"stdout":"done","exitCode":0}'`;
+    const started = Date.now();
+    const result = await host.withLock((section) => section.heldSdk("/bin/sh", ["-c", script], () => undefined));
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+    assert.equal(result.exitCode, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

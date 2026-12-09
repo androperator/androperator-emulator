@@ -55,6 +55,24 @@ const collect = (stream: Readable): Promise<string> => new Promise((resolve) => 
   stream.on("close", () => resolve(text));
 });
 
+/** Collects a stream that may stay open after the output that matters (a process that
+ * outlived its parent can keep the pipe): `take` settles at EOF or after `graceMs`, then
+ * stops reading. */
+const drain = (stream: Readable) => {
+  let text = "";
+  let ended = false;
+  stream.on("error", () => undefined);
+  stream.on("data", (chunk: Buffer) => (text += chunk.toString()));
+  const closed = new Promise<void>((resolve) => stream.on("close", () => { ended = true; resolve(); }));
+  return {
+    async take(graceMs: number): Promise<string> {
+      if (!ended) await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, graceMs).unref())]);
+      stream.destroy();
+      return text;
+    },
+  };
+};
+
 /** Helper-enforced limits (docs/lease-protocol.md, "Held commands"). */
 const HELD_CLIENT_LIMIT_MS = 45_000;
 const SDK_LIMIT_MS = 120_000;
@@ -117,11 +135,14 @@ export class NodeHost implements LeaseHost {
     const stdio = child.stdio as unknown[];
     const permit = stdio[5] as Writable;
     permit.on("error", () => undefined);
+    // Registered at spawn, so an exit (by code or signal) before anyone waits is not missed.
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
     return {
       child,
+      exited,
       report: new Lines(stdio[4] as Readable),
       execError: collect(stdio[6] as Readable),
-      stdout: child.stdout ? collect(child.stdout) : Promise.resolve(""),
+      stdout: child.stdout ? drain(child.stdout) : { take: async () => "" },
       grant: () => permit.end("g"),
       refuse: () => permit.end(),
     };
@@ -146,8 +167,13 @@ export class NodeHost implements LeaseHost {
         throw error;
       }
       h.grant();
-      const [stdout, execError, exit] = await Promise.all([h.stdout, h.execError, h.report.next()]);
-      await new Promise((resolve) => h.child.exitCode !== null ? resolve(null) : h.child.on("exit", resolve));
+      // Finish at the helper's exit report and exit, not at EOF on the program's stdout: a
+      // descendant that left the group, or a child that survived SIGKILL, can keep that
+      // pipe open indefinitely. The child exited before the report (or is reported as a
+      // survivor), so its output is already in the pipe; read what arrives promptly.
+      const [exit] = await Promise.all([h.report.next(), h.exited]);
+      const execError = await Promise.race([h.execError, new Promise<string>((resolve) => setTimeout(() => resolve(""), 250).unref())]);
+      const stdout = await h.stdout.take(250);
       if (execError.trim()) return { ok: false, stdout: "", exitCode: 127 };
       // The helper's exit report says whether it terminated the command at its time
       // limit; the program's own exit status (which may be any number) does not.

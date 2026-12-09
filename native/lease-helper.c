@@ -344,8 +344,10 @@ static int wait_for(pid_t child, long ms) {
  * exited (zombies hold no descriptors). */
 static int live_members(pid_t pgid) {
     pid_t pids[256];
+    /* The unreaped child keeps the group non-empty, so 0 (libproc's error result) means
+     * the list could not be read. */
     int bytes = proc_listpgrppids(pgid, pids, (int)sizeof pids);
-    if (bytes < 0) return -1;
+    if (bytes <= 0) return -1;
     int count = 0;
     for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
         if (pids[i] == 0) continue;
@@ -366,7 +368,8 @@ static int clear_group(pid_t child) {
         if (left == 0) return 0;
         struct timespec pause = {0, 10 * 1000000L};
         nanosleep(&pause, NULL);
-        if (i == 499) return left < 0 ? 0 : left;
+        /* An unreadable list counts as one survivor, so the caller keeps its record. */
+        if (i == 499) return left < 0 ? 1 : left;
     }
     return 0;
 }

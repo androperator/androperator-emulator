@@ -907,4 +907,26 @@ describe("engine review round 1", () => {
       await rejects(call(), "LEASE_NOT_FOUND");
     }
   });
+
+  test("an SDK command for a name with no AVD refuses a corrupt record filed under it and keeps it", async () => {
+    writeFileSync(join(root, "leases", "Newbie.json"), "{not json");
+    corruptExpected = true;
+    for (const operation of ["create", "delete"] as const) {
+      await rejects(engine.sdkMutation(operation, "Newbie", "/sdk/avdmanager", []), "LEASE_CORRUPT_RECORD");
+      assert.equal(store.read().corrupt.length, 1);
+    }
+  });
+
+  test("an SDK command for a name with no AVD refuses an orphan record and a running emulator of that name", async () => {
+    host.addAvd("Gone");
+    const lease = await acquire({ avd: "Gone" });
+    await engine.release({ lease: lease.lease });
+    host.avdList = [];
+    // The idle orphan's emulator still runs.
+    await rejects(engine.sdkMutation("delete", "Gone", "/sdk/avdmanager", []), "LEASE_RESERVED");
+    assert.equal(record("Gone").kind, "idle");
+    // With no record left, the running emulator still refuses the name.
+    rmSync(join(root, "leases", "Gone.json"));
+    await rejects(engine.sdkMutation("delete", "Gone", "/sdk/avdmanager", []), "EMULATOR_ALREADY_RUNNING");
+  });
 });
