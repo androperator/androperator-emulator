@@ -340,14 +340,15 @@ static int wait_for(pid_t child, long ms) {
     }
 }
 
-/* Counts live members of `pgid` other than `leader` (zombies hold no descriptors). */
-static int live_members(pid_t pgid, pid_t leader) {
+/* Counts live (non-zombie) members of `pgid`, the unreaped child included until it has
+ * exited (zombies hold no descriptors). */
+static int live_members(pid_t pgid) {
     pid_t pids[256];
     int bytes = proc_listpgrppids(pgid, pids, (int)sizeof pids);
     if (bytes < 0) return -1;
     int count = 0;
     for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
-        if (pids[i] == 0 || pids[i] == leader) continue;
+        if (pids[i] == 0) continue;
         struct proc_bsdinfo info;
         if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, (int)sizeof info) == (int)sizeof info && info.pbi_status == SZOMB) continue;
         count++;
@@ -355,13 +356,13 @@ static int live_members(pid_t pgid, pid_t leader) {
     return count;
 }
 
-/* Sends SIGKILL to the group until no live member but the (unreaped) leader remains, for
+/* Sends SIGKILL to the group until no live member remains (the child only as a zombie), for
  * up to 5 s; a process forked while an earlier signal was delivered could miss it.
  * Returns the number of members still alive at the end. */
 static int clear_group(pid_t child) {
     for (int i = 0; i < 500; i++) {
         killpg(child, SIGKILL);
-        int left = live_members(child, child);
+        int left = live_members(child);
         if (left == 0) return 0;
         struct timespec pause = {0, 10 * 1000000L};
         nanosleep(&pause, NULL);
@@ -432,11 +433,20 @@ static int command_hold(int argc, char **argv) {
     /* Members left behind (a descendant of an exited child, or one that ignored SIGTERM)
      * would keep the inherited lock: end them before reaping. */
     int survivors = clear_group(child);
+    char extra[48] = "";
+    if (survivors > 0) snprintf(extra, sizeof extra, ",\"groupSurvivors\":%d", survivors);
+    siginfo_t done;
+    memset(&done, 0, sizeof done);
+    if (survivors > 0 && (waitid(P_PID, (id_t)child, &done, WEXITED | WNOHANG | WNOWAIT) != 0 || done.si_pid != child)) {
+        /* The child itself survived SIGKILL (an uninterruptible kernel wait): do not block
+         * on it. Exit without reaping it and send no further signals. */
+        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"timedOut\":%s%s}", timed_out ? "true" : "false", extra);
+        emit(report, json);
+        return EXIT_HOLD_TIMEOUT;
+    }
     while (waitpid(child, &status, 0) < 0) {
         if (errno != EINTR) return setup_error(report, "waitpid", errno);
     }
-    char extra[48] = "";
-    if (survivors > 0) snprintf(extra, sizeof extra, ",\"groupSurvivors\":%d", survivors);
     if (timed_out) {
         snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"timedOut\":true,\"signal\":%d%s}", WIFSIGNALED(status) ? WTERMSIG(status) : 0, extra);
         emit(report, json);
