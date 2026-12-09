@@ -143,7 +143,10 @@ never none. An unreadable `leases/` directory is an error, never an empty fleet.
 resolves to it, **or** `ps` shows a process whose arguments contain `-avd N` or
 `@N` for any alias of it or the filed name of any of its records. ADB or `ps`
 failure is an error ("cannot tell"), never "not running". An emulator ADB lists but
-cannot identify makes every directory "cannot tell".
+cannot identify (its console does not answer `avd name`) makes every directory
+"cannot tell". An emulator whose console answers with a name that resolves to no
+AVD on this host is identified: it runs no local directory, so it makes no
+directory "cannot tell" and counts only toward orphans of that name.
 
 **Own launch alive** (a record whose launch reached `identified` and whose
 `hostBoot` equals the current host boot): the recorded PID matches the recorded
@@ -464,17 +467,24 @@ emulator does not stop. ADB failures abort the release and keep the lease. Resul
 The operator command for records that cannot clear themselves. It acts on the
 records of the directory of `NAME` (any alias), after reconcile.
 
-**Orphans.** When `NAME` resolves to no AVD (it was deleted, or a guarded `create`
-never finished), recover acts on the records filed under `NAME` instead (`lease
-status` lists them as `orphans`). There is no directory to reconcile, so each orphan
-is handled on its own, using its filed name as its only alias: an `sdk/writing`
-record whose writer is gone by R4's condition is removed and reported
-`inconsistent`, and one whose writer is not gone is skipped (`LEASE_NOT_GONE`).
-Any other orphan is removed only if the gone barrier passes for it with recover's
-waivers (no ADB-listed emulator's console names it, no `ps` process names it, and
-its own launch is not alive); if its own launch is alive, step 4's identity-verified
-signal path runs first. Otherwise it is kept (`LEASE_NOT_GONE`). Removing orphans
-frees their ports and their name for `create`.
+**Orphans.** An orphan is a record whose `path` is no current AVD's directory and
+whose filed name resolves to no AVD (the AVD was deleted, or a guarded `create`
+never finished). When `NAME` resolves to no AVD, recover acts on the records filed
+under `NAME`: one whose `path` is still a current AVD's directory is a record of
+that directory, and recover handles that directory as above. The rest are orphans
+(`lease status` lists them as `orphans`). There is no directory to reconcile, so
+each orphan is handled on its own, using its filed name as its only alias, after
+the same preconditions as other records (a live lease, an `ordinary/booting` record
+before its deadline and a corrupt record are skipped): an `sdk/writing` record whose
+writer is gone by R4's condition is removed and reported `inconsistent`, and one
+whose writer is not gone is skipped (`LEASE_NOT_GONE`). Any other orphan is removed
+only if the gone barrier passes for it with recover's waivers (no ADB-listed
+emulator's console names it, no `ps` process names it, and its own launch is not
+alive); if its own launch is alive, step 4's identity-verified signal path runs
+first. Otherwise it is kept (`LEASE_NOT_GONE`). Removing orphans frees their ports
+and their name for `create`. An orphan whose emulator still runs without a live own
+launch is kept until that emulator is stopped outside the package (see
+[Documented limits](#documented-limits)).
 
 Preconditions, per record: a `lease` record with no stale reason is skipped
 (`LEASE_HELD`); an `ordinary/booting` record before its `deadline` (boot timeout plus
@@ -577,7 +587,9 @@ and changes nothing; `lease restart --window` gives a window.
 ### Guarded ordinary stop (`stop --serial S`)
 
 Resolve the directory under the lock through `emu avd name` on `S`
-(unidentifiable: refuse `ADB_QUERY_FAILED`; not listed: `EMULATOR_NOT_RUNNING`).
+(unidentifiable: refuse `ADB_QUERY_FAILED`; not listed: `EMULATOR_NOT_RUNNING`; a
+name that resolves to no local AVD: refuse `EMULATOR_NOT_RUNNING` with
+`details.unknownAvd`, since the package manages only local AVDs).
 
 | Records of the directory | Result |
 | --- | --- |
@@ -646,6 +658,10 @@ reused.
 - Work already dispatched by a holder when its lease changes is not recalled.
 - A descendant that both closes the inherited lock descriptor and leaves its
   process group escapes the SDK-writer and held-command detection.
+- An emulator whose AVD this host no longer defines (deleted while it ran, or
+  started from another AVD home) cannot be stopped by the package unless a record's
+  own launch started it; its orphan record stays until the emulator is stopped
+  outside the package.
 - The held-command time limit depends on the helper staying alive. A helper killed
   with SIGKILL leaves its child running with the lock and no limit, and a
   descendant that leaves the child's process group but keeps the lock descriptor is

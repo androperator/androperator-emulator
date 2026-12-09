@@ -75,8 +75,8 @@ Data: `{root, endpoint, maintenance, avds: [...], orphans: [...]}`. Each AVD ent
 | `holder` | null, or `{lease, kind, recordState, owner, purpose, expiresAt, expiresInSeconds, staleReason, note, heldAs}`; `heldAs` is the AVD name the record is filed under (an alias of `name` or `name` itself); fields that do not apply to the record's kind are null |
 | `recordFiles` | string[]: every record file of the directory (more than one in a conflict) |
 
-`orphans` lists records whose AVD this host no longer defines, with the same
-`holder` and `recordFiles` fields.
+`orphans` lists records whose `path` is no current AVD's directory and whose filed
+name resolves to no AVD, with the same `holder` and `recordFiles` fields.
 
 ### `lease acquire`
 
