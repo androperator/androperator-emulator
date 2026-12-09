@@ -219,12 +219,16 @@ exited after `T` ms (counted from the fork), the helper sends SIGTERM to the chi
 process group and waits up to 5 s for it to exit. Then, whether the child exited on
 its own or after SIGTERM, the helper sends SIGKILL to the group, so no member left
 behind (a descendant of an exited command, or one that ignored SIGTERM) keeps the
-inherited lock, and only then reaps the child. Until it is reaped, the child keeps
+inherited lock. It then lists the group's members (`proc_listpgrppids`) and sends
+SIGKILL again every 10 ms, for up to 5 s, until only the child's zombie remains (a
+process forked while the first signal was delivered could otherwise miss it); only
+then does it reap the child. If members still remain after 5 s, it reaps the child
+anyway and adds `groupSurvivors` (their count) to its exit report. Until it is reaped, the child keeps
 its PID and group ID from being reused, so every signal reaches only this group. The
 helper then reports `{ok: true, role: "exit", code}` or `{ok: true, role: "exit",
 signal}`, or for a command that reached its limit `{ok: true, role: "exit",
 timedOut: true, signal}` and exit status 4. So when `hold` exits, its process group
-is empty. Limits: 45 s for the held device client (a backstop; the client limits
+is empty unless the report names `groupSurvivors`. Limits: 45 s for the held device client (a backstop; the client limits
 itself first) and 120 s for SDK commands.
 
 ### Held device commands

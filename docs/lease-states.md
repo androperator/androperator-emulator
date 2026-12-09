@@ -230,11 +230,15 @@ the operation's table.
 | R1 | `ordinary/booting`, `ordinary/failed` | own launch registered | remove (that start succeeded) |
 | R2 | `ordinary/booting`, `ordinary/failed` | passes the gone barrier | remove |
 | R3 | `ordinary/stopping` | after F, passes the gone barrier | remove |
-| R4 | `sdk/writing` | the writer is gone: its `hostBoot` differs from the current host boot, or its process group is empty and neither recorded identity matches a live process | reconcile the AVD files (below); if consistent, remove; if not, keep it (recover removes it and reports the inconsistency) |
+| R4 | `sdk/writing` | the writer is gone: its `hostBoot` differs from the current host boot, or neither recorded identity (helper, child) matches a live process | reconcile the AVD files (below); if consistent, remove; if not, keep it (recover removes it and reports the inconsistency) |
 | R5 | `idle` | the directory is not running (barrier item 1, checked first, so no guest read is needed) | remove |
 
-R4 is safe because the lock is held: no process can have inherited the writer's
-lock section. File consistency: for `delete`, the AVD directory and its `.ini` are
+R4 is safe because the lock is held: a process still holding the writer's inherited
+lock descriptor would have kept this section from starting, so once the helper and
+child are gone, a member left in the recorded process group (or an unrelated process
+that reused its ID) is not writing under the lock. Recover reports such members in
+`groupMembers`; a descendant that closed the descriptor and left the group is a
+documented limit. File consistency: for `delete`, the AVD directory and its `.ini` are
 both absent or both present; for `create` and `replace`, both are present and
 parse. An idle record whose directory still runs is left for the operation's table.
 
@@ -480,8 +484,8 @@ writer is gone by R4's condition is removed and reported `inconsistent`, and one
 whose writer is not gone is skipped (`LEASE_NOT_GONE`). Any other orphan is removed
 only if the gone barrier passes for it with recover's waivers (no ADB-listed
 emulator's console names it, no `ps` process names it, and its own launch is not
-alive); if its own launch is alive, step 4's identity-verified signal path runs
-first. Otherwise it is kept (`LEASE_NOT_GONE`). Removing orphans frees their ports
+alive); if its own launch is alive, recover marks the orphan `stopping` (step 2)
+and then runs step 4's identity-verified signal path. Otherwise it is kept (`LEASE_NOT_GONE`). Removing orphans frees their ports
 and their name for `create`. An orphan whose emulator still runs without a live own
 launch is kept until that emulator is stopped outside the package (see
 [Documented limits](#documented-limits)).
@@ -613,7 +617,7 @@ Only these `avdmanager` operations write `sdk` records.
 | `lease` | refuse `LEASE_HELD`; leased delete, replace and wipe-and-start are refused in the first release |
 | other record (left by reconcile, except a removable `idle`) | refuse `LEASE_RESERVED` |
 | any, running | refuse `EMULATOR_ALREADY_RUNNING` |
-| none or `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command with a 120 s limit (the record stores helper and child identities and process group before permission), wait for `hold` to exit (its process group is then empty, so the writer is gone by R4's condition), reconcile files, and remove the record if they are consistent; if not, keep it for `lease recover` to report. A command that reached its limit (the helper terminated its group) fails `LEASE_COMMAND_TIMEOUT` after the same file check. If Node dies, the record stays until R4 or `lease recover` proves the writer gone. |
+| none or `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command with a 120 s limit (the record stores helper and child identities and process group before permission), wait for `hold` to exit (the writer is then gone by R4's condition; if the exit report names `groupSurvivors`, keep the record for R4 and recover rather than removing it), reconcile files, and remove the record if they are consistent; if not, keep it for `lease recover` to report. A command that reached its limit (the helper terminated its group) fails `LEASE_COMMAND_TIMEOUT` after the same file check. If Node dies, the record stays until R4 or `lease recover` proves the writer gone. |
 
 `create` also checks the new name: an existing record or AVD with that name, or a
 directory another AVD uses, refuses.
