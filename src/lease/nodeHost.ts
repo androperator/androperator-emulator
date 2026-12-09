@@ -1,5 +1,6 @@
 // The real LeaseHost: the packaged lease-helper, the ADB server, ps, lsof and the
 // Android SDK on this Mac (macOS arm64 only).
+import { findAvd } from "./names.js";
 import { spawn, execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, createReadStream, existsSync, openSync, realpathSync } from "node:fs";
@@ -227,7 +228,7 @@ export class NodeHost implements LeaseHost {
   avds(): Promise<AvdInfo[]> { return this.options.avds(); }
 
   async resolveAvd(name: string): Promise<string | null> {
-    return (await this.avds()).find((avd) => avd.name === name)?.path ?? null;
+    return findAvd(await this.avds(), name)?.path ?? null;
   }
 
   adbDevices(): Promise<AdbDevice[]> { return adbDevices(this.endpoint.port); }

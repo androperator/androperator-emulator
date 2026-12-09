@@ -1,5 +1,6 @@
 // Shared lease steps: device state, the gone barrier, reconcile, stop (S), finish
 // stopping (F) and port allocation (docs/lease-states.md).
+import { nameKey } from "./names.js";
 import { fail, isFailure } from "./errors.js";
 import type { LeaseHost, LockSection } from "./host.js";
 import { Observation } from "./observe.js";
@@ -41,10 +42,11 @@ export class Section {
 
   /** Records of a directory: by path, plus any record (corrupt included) filed under one of its names. */
   of(path: string): { records: StoredRecord[]; corrupt: Fleet["corrupt"] } {
-    const names = new Set(this.aliasesOf(path));
+    // Filed names count without regard to case: on APFS, `Pixel.json` and `pixel.json` are one file.
+    const names = new Set(this.aliasesOf(path).map(nameKey));
     return {
-      records: this.fleet.records.filter((stored) => stored.record.path === path || names.has(stored.name)),
-      corrupt: this.fleet.corrupt.filter((corrupt) => names.has(corrupt.name)),
+      records: this.fleet.records.filter((stored) => stored.record.path === path || names.has(nameKey(stored.name))),
+      corrupt: this.fleet.corrupt.filter((corrupt) => names.has(nameKey(corrupt.name))),
     };
   }
 

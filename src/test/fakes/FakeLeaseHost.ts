@@ -1,5 +1,6 @@
 // A simulated Mac for lease engine tests: AVDs, emulators, processes, ADB, a fake
 // clock and an in-memory fleet lock. Behavior knobs let tests script failures.
+import { findAvd } from "../../lease/names.js";
 import type { AdbDevice, ShellResult } from "../../lease/adbSocket.js";
 import type { Endpoint } from "../../lease/endpoint.js";
 import type { AvdInfo, Binaries, HeldResult, LaunchOutcome, LaunchProgress, LaunchRequest, LeaseHost, LockSection, ProcInfo, PsEntry } from "../../lease/host.js";
@@ -201,7 +202,8 @@ export class FakeLeaseHost implements LeaseHost {
     if (!this.locked) this.avdReadsUnlocked++;
     return this.avdList;
   }
-  async resolveAvd(name: string): Promise<string | null> { return this.avdList.find((a) => a.name === name)?.path ?? null; }
+  // Like the real host: the emulator resolves an AVD name without regard to case.
+  async resolveAvd(name: string): Promise<string | null> { return findAvd(this.avdList, name)?.path ?? null; }
 
   async adbDevices(): Promise<AdbDevice[]> {
     if (this.adbFails) throw new Error("adb server unavailable");

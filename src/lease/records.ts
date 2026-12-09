@@ -1,4 +1,5 @@
 // Lease records and their strict validation (docs/lease-states.md, "Records").
+import { sameName } from "./names.js";
 
 export interface ProcessIdentity {
   pid: number;
@@ -234,7 +235,7 @@ export function parseRecord(text: string, name: string, file: string): LeaseFile
     const id = str(v.id, "id");
     const prefix = PREFIX[kind as keyof typeof PREFIX];
     if (!id.startsWith(prefix) || !HEX8.test(id.slice(prefix.length))) bad("id has the wrong form for its kind");
-    if (str(v.avd, "avd") !== name) bad(`record names ${String(v.avd)} but is filed under ${name}`);
+    if (!sameName(str(v.avd, "avd"), name)) bad(`record names ${String(v.avd)} but is filed under ${name}`);
     if (!str(v.path, "path").startsWith("/")) bad("path must be absolute");
     str(v.endpoint, "endpoint");
     optStr(v.note, "note");

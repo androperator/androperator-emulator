@@ -1,4 +1,5 @@
 // The lease operations (docs/lease-states.md, "Operations").
+import { findAvd, nameKey, sameName } from "./names.js";
 import { fail, isFailure, type LeaseFailure } from "./errors.js";
 import type { AvdInfo, LaunchOutcome, LeaseHost } from "./host.js";
 import { Section, MARKER, iso, type DeviceState, type Placed } from "./core.js";
@@ -117,7 +118,7 @@ export class LeaseEngine {
   // --- acquire --------------------------------------------------------------
 
   private candidates(avds: AvdInfo[], request: AcquireRequest): AvdInfo[] {
-    if (request.avd !== undefined) return avds.filter((avd) => avd.name === request.avd);
+    if (request.avd !== undefined) return avds.filter((avd) => sameName(avd.name, request.avd!));
     const special = new Set(["wear", "tv", "auto"]);
     return avds.filter((avd) => (request.api === undefined || avd.api === request.api)
       && (request.form === undefined ? !special.has(avd.form) : avd.form === request.form)
@@ -478,7 +479,7 @@ export class LeaseEngine {
       this.conflictCheck(s, record.path);
       this.endpointCheck(record);
       if (record.state !== "ready") fail("LEASE_NOT_READY", `Lease ${record.id} is ${record.state}`, { lease: record.id, state: record.state });
-      if (request.avds?.length && !request.avds.some((name) => name === record.avd || avds.some((avd) => avd.name === name && avd.path === record.path))) {
+      if (request.avds?.length && !request.avds.some((name) => sameName(name, record.avd) || avds.some((avd) => sameName(avd.name, name) && avd.path === record.path))) {
         fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.avd}`, { lease: record.id, avd: record.avd });
       }
       if (request.serial !== undefined && request.serial !== record.serial) fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.serial}`, { lease: record.id, serial: record.serial });
@@ -637,15 +638,15 @@ export class LeaseEngine {
   async recover(request: { avd: string }) {
     type Entry = { kind: string; id: string; file: string; action: "stopped" | "discarded" | "removed" | "skipped" | "kept"; code: string | null; signaled: string[]; inconsistent: string | null; groupMembers: number[] };
     return this.section(async (s, avds) => {
-      const avd = avds.find((a) => a.name === request.avd);
+      const avd = findAvd(avds, request.avd);
       let path = avd?.path;
       if (!path) {
         // NAME resolves to no AVD. A record filed under it whose path is still a current
         // AVD's directory belongs to that directory; the rest are orphans.
-        const filed = s.fleet.records.filter((r) => r.name === request.avd);
+        const filed = s.fleet.records.filter((r) => sameName(r.name, request.avd));
         path = filed.find((r) => avds.some((a) => a.path === r.record.path))?.record.path;
         if (!path) {
-          const corrupt = s.fleet.corrupt.filter((c) => c.name === request.avd);
+          const corrupt = s.fleet.corrupt.filter((c) => sameName(c.name, request.avd));
           if (filed.length + corrupt.length === 0) fail("LEASE_NOT_FOUND", `No AVD or record named ${request.avd}`);
           return this.recoverOrphans(s, request.avd, filed, corrupt);
         }
@@ -752,8 +753,8 @@ export class LeaseEngine {
     // own launch is not alive.
     const gone = async (launch: Launch | null): Promise<boolean> => {
       s.see.refresh();
-      if ((await s.see.adb()).some((entry) => entry.name === name)) return false;
-      if ((await s.see.ps()).some((entry) => Observation.avdArgs(entry.args).includes(name))) return false;
+      if ((await s.see.adb()).some((entry) => sameName(entry.name, name))) return false;
+      if ((await s.see.ps()).some((entry) => Observation.avdArgs(entry.args).some((arg) => sameName(arg, name)))) return false;
       return !(await s.see.ownLaunchAlive(launch));
     };
     const goneWithin = async (launch: Launch | null, ms: number): Promise<boolean> => {
@@ -845,8 +846,8 @@ export class LeaseEngine {
       }
       const known = new Set(avds.map((a) => a.path));
       // An orphan's path is no current AVD's directory and its filed name resolves to no AVD.
-      const names = new Set(avds.map((a) => a.name));
-      const orphans = s.fleet.records.filter((r) => !known.has(r.record.path) && !names.has(r.name)).map((r) => ({ holder: holderOf(r), recordFiles: [r.file] }));
+      const names = new Set(avds.map((a) => nameKey(a.name)));
+      const orphans = s.fleet.records.filter((r) => !known.has(r.record.path) && !names.has(nameKey(r.name))).map((r) => ({ holder: holderOf(r), recordFiles: [r.file] }));
       return { root: this.deps.store.root, endpoint: this.host.endpoint.key, maintenance: this.deps.store.maintenance(), avds: rows, orphans };
     }, { exempt: true });
   }
@@ -867,7 +868,7 @@ export class LeaseEngine {
     if (request.lease !== undefined) return this.startLeased({ ...request, lease: request.lease });
     const timeoutMs = (request.bootTimeoutSeconds ?? 180) * 1000;
     const claim = await this.section(async (s, avds) => {
-      const avd = avds.find((a) => a.name === request.name);
+      const avd = findAvd(avds, request.name);
       if (!avd) fail("EMULATOR_NOT_FOUND", `No AVD named ${request.name}`, { name: request.name });
       await this.reconcile(s, avd.path);
       this.conflictCheck(s, avd.path);
@@ -959,7 +960,7 @@ export class LeaseEngine {
       if (Date.parse(record.expiresAt) <= this.host.now()) fail("LEASE_EXPIRED", `Lease ${record.id} expired; renew it`, { lease: record.id, serial: record.serial });
       this.endpointCheck(record);
       this.conflictCheck(s, record.path);
-      const avd = avds.find((a) => a.name === request.name);
+      const avd = findAvd(avds, request.name);
       if (!avd || avd.path !== record.path) fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.avd}, not ${request.name}`, { lease: record.id });
       const state = record.state === "stopping" ? "stopping" : await s.deviceState(record);
       if (state === "ours") {
@@ -1021,7 +1022,7 @@ export class LeaseEngine {
   /** Runs `edit` in a lock section after the storage-edit checks. */
   async storageEdit(name: string, edit: () => void) {
     return this.section(async (s, avds) => {
-      const avd = avds.find((a) => a.name === name);
+      const avd = findAvd(avds, name);
       if (!avd) fail("EMULATOR_NOT_FOUND", `No AVD named ${name}`, { name });
       await this.reconcile(s, avd.path);
       this.conflictCheck(s, avd.path);
@@ -1036,7 +1037,7 @@ export class LeaseEngine {
   /** A guarded avdmanager create, replace or delete, run as a held command. */
   async sdkMutation(operation: "create" | "replace" | "delete", name: string, program: string, args: string[]) {
     return this.section(async (s, avds) => {
-      const avd = avds.find((a) => a.name === name);
+      const avd = findAvd(avds, name);
       // `create` writes `<avd home>/<name>.avd`; a path argument would put it where the
       // package cannot check it.
       if (operation === "create" && args.some((arg) => arg === "-p" || arg === "--path" || arg.startsWith("--path="))) {
@@ -1051,13 +1052,13 @@ export class LeaseEngine {
       if (!avd) {
         // No AVD has this name: records filed under it (or naming it) are orphans, which
         // only recover's barrier may clear, and a corrupt one is for the operator.
-        if (s.fleet.corrupt.some((c) => c.name === name)) fail("LEASE_CORRUPT_RECORD", `A corrupt record is filed under ${name}`, { name });
-        const orphan = s.fleet.records.find((r) => r.name === name || r.record.avd === name);
+        if (s.fleet.corrupt.some((c) => sameName(c.name, name))) fail("LEASE_CORRUPT_RECORD", `A corrupt record is filed under ${name}`, { name });
+        const orphan = s.fleet.records.find((r) => sameName(r.name, name) || sameName(r.record.avd, name));
         if (orphan?.record.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { lease: orphan.record.id });
         if (orphan) fail("LEASE_RESERVED", `${name} has a record; run lease recover`, { record: orphan.record.id, recover: true });
         // An emulator of that name may still run (deleted while running, or another AVD home).
         s.see.refresh();
-        if ((await s.see.adb()).some((entry) => entry.name === name) || (await s.see.ps()).some((entry) => Observation.avdArgs(entry.args).includes(name))) {
+        if ((await s.see.adb()).some((entry) => sameName(entry.name, name)) || (await s.see.ps()).some((entry) => Observation.avdArgs(entry.args).some((arg) => sameName(arg, name)))) {
           fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
         }
       }
@@ -1114,7 +1115,9 @@ export class LeaseEngine {
       }
       if ("handle" in from) {
         const { handle } = from;
-        if (s.of(handle.path).records.length || !(await this.handleRegistered(s, handle))) fail("LEASE_TARGET_CHANGED", "The launch was superseded");
+        if (s.of(handle.path).records.length || s.of(handle.path).corrupt.length || this.claimedElsewhere(s, handle.serial, handle.avd) || !(await this.handleRegistered(s, handle))) {
+          fail("LEASE_TARGET_CHANGED", "The launch was superseded");
+        }
         return { avd: handle.avd, path: handle.path, serial: handle.serial, session: await s.readSession(handle.serial, handle.path), authority: { unleased: true, launch: handle.launch } };
       }
       const listed = (await s.see.adb()).find((entry) => entry.serial === from.serial);
@@ -1128,8 +1131,8 @@ export class LeaseEngine {
 
   /** Does any record, of any directory or an orphan, carry this serial or the AVD's name? */
   private claimedElsewhere(s: Section, serial: string, name: string): boolean {
-    return s.fleet.records.some((r) => r.name === name || r.record.avd === name || ("serial" in r.record && r.record.serial === serial))
-      || s.fleet.corrupt.some((c) => c.name === name);
+    return s.fleet.records.some((r) => sameName(r.name, name) || sameName(r.record.avd, name) || ("serial" in r.record && r.record.serial === serial))
+      || s.fleet.corrupt.some((c) => sameName(c.name, name));
   }
 
   async writeDeviceSetting(target: Awaited<ReturnType<LeaseEngine["pinTarget"]>>, setting: { namespace: "system" | "secure" | "global"; key: string; value: string }) {

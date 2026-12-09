@@ -1,5 +1,6 @@
 // One lock section's view of the host: ADB, ps and process identities, read once
 // and refreshed on demand (docs/lease-states.md, "Classifications").
+import { nameKey } from "./names.js";
 import { fail, isFailure } from "./errors.js";
 import type { LeaseHost, PsEntry, ProcInfo } from "./host.js";
 import { portOfSerial, sameIdentity, type Launch, type LeaseFileRecord, type ProcessIdentity, type Session } from "./records.js";
@@ -118,7 +119,7 @@ export class Observation {
 
   /** Names that count for a directory: its aliases plus the filed names of its records. */
   namesFor(path: string, records: LeaseFileRecord[]): Set<string> {
-    return new Set([...this.aliases(path), ...records.filter((r) => r.path === path).map((r) => r.avd)]);
+    return new Set([...this.aliases(path), ...records.filter((r) => r.path === path).map((r) => r.avd)].map(nameKey));
   }
 
   /**
@@ -133,7 +134,7 @@ export class Observation {
   async isRunning(path: string, records: LeaseFileRecord[]): Promise<boolean> {
     if ((await this.adb()).some((entry) => entry.path === path)) return true;
     const names = this.namesFor(path, records);
-    return (await this.ps()).some((entry) => Observation.avdArgs(entry.args).some((name) => names.has(name)));
+    return (await this.ps()).some((entry) => Observation.avdArgs(entry.args).some((name) => names.has(nameKey(name))));
   }
 
   /**
@@ -151,7 +152,7 @@ export class Observation {
     const names = this.namesFor(path, records);
     const table = await this.ps();
     const candidates = pids.map((pid) => table.find((entry) => entry.pid === pid))
-      .filter((entry): entry is PsEntry => entry !== undefined && Observation.avdArgs(entry.args).some((name) => names.has(name)));
+      .filter((entry): entry is PsEntry => entry !== undefined && Observation.avdArgs(entry.args).some((name) => names.has(nameKey(name))));
     if (pids.length !== 1 || candidates.length !== 1) {
       cannotTell(`Cannot tell which process serves ${serial}`, { serial, listeners: pids });
     }

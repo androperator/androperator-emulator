@@ -978,4 +978,35 @@ describe("engine review round 1", () => {
     await rejects(engine.startOrdinary({ name: "Missing" }), "EMULATOR_NOT_FOUND");
     await rejects(engine.storageEdit("Missing", () => undefined), "EMULATOR_NOT_FOUND");
   });
+
+  test("an emulator started under a differently cased name is that AVD running", async () => {
+    host.addAvd("Pixel_9");
+    host.runEmulator("pixel_9", 5556);
+    await rejects(engine.storageEdit("Pixel_9", () => undefined), "EMULATOR_ALREADY_RUNNING");
+    await rejects(engine.sdkMutation("delete", "Pixel_9", "/sdk/avdmanager", []), "EMULATOR_ALREADY_RUNNING");
+    const stopped = await engine.stopOrdinary({ serial: "emulator-5556" });
+    assert.equal(stopped.stopped, true);
+  });
+
+  test("a record filed under a differently cased name is never overwritten", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    const original = readFileSync(join(root, "leases", "Pixel.json"), "utf8");
+    // Pixel's emulator stops and the AVD is deleted; a new AVD differs only in case.
+    host.stopEmulator(host.emulator(lease.serial)!);
+    host.avdList = [];
+    host.addAvd("pixel");
+    await rejects(acquire({ avd: "pixel" }), "LEASE_HELD");
+    assert.equal(readFileSync(join(root, "leases", "Pixel.json"), "utf8"), original);
+    assert.deepEqual(readdirSync(join(root, "leases")).filter((f) => f.endsWith(".json")), ["Pixel.json"]);
+  });
+
+  test("a handle pin refuses a corrupt record under an alias", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("PixelAlias", { path: "/avds/Pixel.avd" });
+    const started = await engine.startOrdinary({ name: "Pixel" });
+    writeFileSync(join(root, "leases", "PixelAlias.json"), "{not json");
+    corruptExpected = true;
+    await rejects(engine.pinTarget({ handle: started.handle! }), "LEASE_TARGET_CHANGED");
+  });
 });
