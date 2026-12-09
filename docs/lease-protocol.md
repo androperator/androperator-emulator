@@ -11,8 +11,11 @@ package's `protocolVersion`.
 
 Leases are supported on macOS on Apple silicon (`process.platform === "darwin"`
 and `process.arch === "arm64"`) with the packaged `lease-helper` present and
-runnable. Phase 2 adds `lease-helper procinfo PID`, which prints the process's
-kernel start time (`startSec`, `startUsec`) and process group, and the engine reads
+runnable. Phase 2 adds `lease-helper procinfo PID...` (helper protocol 2), which
+prints one JSON object per PID: `{pid, alive, inspectable, ppid, pgid, startSec,
+startUsec, path}` for a live process it can inspect (`path` is the executable's
+realpath), `{pid, alive: true, inspectable: false}` for one it cannot, and
+`{pid, alive: false}` for one that does not exist. The engine reads
 the host boot from `sysctl kern.bootsessionuuid`. `androperator-emulator --version` reports:
 
 ```json
@@ -213,6 +216,13 @@ writes) run under `lease-helper hold` as the package's **held device client**,
 - speaks the emulator console protocol directly to `127.0.0.1:<console port>`,
   authenticating with `~/.emulator_console_auth_token`, for `kill` and
   `avd name`.
+- bounds every command itself: connecting, authenticating and reading the reply
+  together take at most 10 s for a console command and 30 s for a shell command.
+  At the limit it closes its sockets and exits on its own with
+  `{ok: false, timedOut: true}`, so a hung emulator or adbd never keeps the fleet
+  lock held. A timed-out command is "cannot tell" for the operation that sent it
+  (a timed-out `kill` is a shutdown that was not confirmed; the gone barrier
+  decides what happens next).
 - exits with the command's result: `{ok, stdout, exitCode}` on stdout.
 
 The ADB server is started (outside any lock-inheriting process) before a held
