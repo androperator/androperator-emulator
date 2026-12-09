@@ -310,7 +310,7 @@ Additions, all asynchronous and all refusing with the codes above:
 | `acquireLease(config, request)`, `checkLease(config, {lease, serial?, avds?})`, `renewLease(config, {lease, ttlSeconds})`, `restartLease(config, {lease, …})`, `releaseLease(config, {lease, stop})`, `recoverLease(config, {avd})`, `setLeaseMaintenance(config, on)` | the `lease` commands |
 | `startEmulator(config, {name, mode, options?, lease?})` | guarded start; returns `{avdName, serial, booted, started, handle}` where `handle` is an opaque launch handle |
 | `stopEmulator(config, {serial, lease?})` | guarded stop |
-| `pinTarget(config, {handle} | {lease} | {serial})` | issues a pinned target only when registration matches the handle's generation (or the lease is `ready`, or the serial runs a local AVD and no record, orphans included, has that AVD's name or that serial) under the lock; refuses `LEASE_TARGET_CHANGED` otherwise |
+| `pinTarget(config, {handle} | {lease} | {serial})` | issues a pinned target only when registration matches the handle's generation (or the lease is `ready`, or the serial runs a local AVD and no record, orphans included, has that AVD's name or that serial) under the lock; a serial whose console names an AVD this host does not define refuses `EMULATOR_UNKNOWN_AVD`; any other mismatch refuses `LEASE_TARGET_CHANGED` |
 | `writeDeviceSetting(config, target, {namespace, key, value})` | guarded settings write through the held device client |
 
 Guarded SDK mutations keep their names: `createAvd(config, options)` and
