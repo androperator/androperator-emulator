@@ -669,7 +669,9 @@ reused.
 - The held-command time limit depends on the helper staying alive. A helper killed
   with SIGKILL leaves its child running with the lock and no limit, and a
   descendant that leaves the child's process group but keeps the lock descriptor is
-  not reached by the helper's group signals. Either keeps the lock until it exits;
+  not reached by the helper's group signals. A group member (the child included)
+  that survives SIGKILL, such as one in an uninterruptible kernel wait, is reported
+  in `groupSurvivors` and also keeps the inherited lock. Each keeps the lock until it exits;
   `details.holders` on `LEASE_LOCK_TIMEOUT` names it for the operator.
 - A process group ID can be reused after its leader exits; `own-registered` also
   requires the serial's emulator process in that group, and recover reports, rather
