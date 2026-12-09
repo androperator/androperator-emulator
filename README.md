@@ -190,6 +190,8 @@ only, and nothing in the package uses it yet. On such a Mac, run
 acceptance tests. `npm run release:pack -- --with-helper ARCHIVE` packs and checks
 a candidate archive that includes the signed helper, and the macOS CI job uploads
 that archive. A plain `npm pack` or `npm run release:pack` never includes the helper.
+The lease behavior and machine interface are specified in
+[lease states](docs/lease-states.md) and [lease protocol](docs/lease-protocol.md).
 
 ## Android Auto Desktop Head Unit
 
