@@ -207,6 +207,18 @@ function expectedKeys(kind: string, state: string, v: Obj): string[] | null {
   }
 }
 
+/**
+ * The record moved to `state` with `changes` applied, carrying exactly the fields the
+ * spec's table gives that kind/state: fields of the old state are dropped.
+ */
+export function withState<R extends LeaseFileRecord>(record: R | LeaseFileRecord, state: LeaseFileRecord["state"], changes: Record<string, unknown> = {}): LeaseFileRecord {
+  const next: Obj = { ...record, ...changes, state };
+  const keys = expectedKeys(String(next.kind), state, next);
+  if (keys === null) throw new Error(`invalid kind/state ${String(next.kind)}/${state}`);
+  for (const key of Object.keys(next)) if (!keys.includes(key)) delete next[key];
+  return next as unknown as LeaseFileRecord;
+}
+
 /** Parses a record file's text, or explains why it is corrupt. `name` is the file's AVD name. */
 export function parseRecord(text: string, name: string, file: string): LeaseFileRecord | CorruptRecord {
   try {

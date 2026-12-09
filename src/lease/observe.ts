@@ -1,6 +1,6 @@
 // One lock section's view of the host: ADB, ps and process identities, read once
 // and refreshed on demand (docs/lease-states.md, "Classifications").
-import { fail } from "./errors.js";
+import { fail, isFailure } from "./errors.js";
 import type { LeaseHost, PsEntry, ProcInfo } from "./host.js";
 import { portOfSerial, sameIdentity, type Launch, type LeaseFileRecord, type ProcessIdentity, type Session } from "./records.js";
 
@@ -141,6 +141,16 @@ export class Observation {
     const info = await this.info(candidates[0].pid);
     if (info === null || info === "uninspectable") cannotTell(`Cannot inspect the process serving ${serial}`, { serial, pid: candidates[0].pid });
     return { ...candidates[0], identity: { pid: info.pid, startSec: info.startSec, startUsec: info.startUsec } };
+  }
+
+  /** A guest shell command; a transport failure (device offline, server gone) is "cannot tell". */
+  async shell(serial: string, command: string): Promise<{ stdout: string; exitCode: number }> {
+    try {
+      return await this.host.shell(serial, command);
+    } catch (error) {
+      if (isFailure(error)) throw error;
+      return cannotTell(`Could not run a shell command on ${serial}: ${(error as Error).message}`, { serial });
+    }
   }
 
   async bootId(serial: string): Promise<string> {

@@ -23,10 +23,21 @@ beforeEach(() => {
   store.ensure();
   engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]) });
 });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+let corruptExpected = false;
+beforeEach(() => { corruptExpected = false; });
+afterEach(() => {
+  // Every record the engine writes must parse: a corrupt one blocks its AVD until deleted by hand.
+  const corrupt = store.read().corrupt;
+  rmSync(root, { recursive: true, force: true });
+  if (!corruptExpected) assert.deepEqual(corrupt.map((c) => c.reason), []);
+});
 
 const records = (): LeaseFileRecord[] => store.read().records.map((r) => r.record);
-const record = (avd: string) => JSON.parse(readFileSync(join(root, "leases", `${avd}.json`), "utf8")) as LeaseFileRecord & Record<string, unknown>;
+const record = (avd: string) => {
+  const corrupt = store.read().corrupt.find((c) => c.name === avd);
+  assert.equal(corrupt, undefined, corrupt?.reason);
+  return JSON.parse(readFileSync(join(root, "leases", `${avd}.json`), "utf8")) as LeaseFileRecord & Record<string, unknown>;
+};
 const acquire = (request: Partial<AcquireRequest> = {}) => engine.acquire({ purpose: "test", ...request });
 async function rejects(promise: Promise<unknown>, code: string): Promise<Record<string, unknown>> {
   try {
@@ -193,6 +204,7 @@ describe("stale leases", () => {
   test("a corrupt record blocks its AVD and its aliases", async () => {
     host.addAvd("Pixel");
     host.addAvd("PixelAlias", { path: "/avds/Pixel.avd" });
+    corruptExpected = true;
     writeFileSync(join(root, "leases", "Pixel.json"), "{not json");
     await rejects(acquire({ avd: "PixelAlias" }), "LEASE_CORRUPT_RECORD");
     assert.equal((await engine.status()).avds[0].state, "corrupt");
@@ -638,5 +650,77 @@ describe("guarded ordinary commands", () => {
     host.processes = [];
     await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "--name", "Pixel"]);
     assert.equal(readdirSync(join(root, "leases")).length, 0);
+  });
+});
+
+describe("engine review round 1", () => {
+  test("recover stops a running idle emulator", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    await engine.release({ lease: first.lease });
+    assert.equal(record("Pixel").kind, "idle");
+    const result = await engine.recover({ avd: "Pixel" });
+    assert.deepEqual(result.records.map((r) => r.action), ["stopped"]);
+    assert.deepEqual(host.kills, [first.serial]);
+    assert.equal(records().length, 0);
+  });
+
+  test("a restart whose boot never completes and whose stop is not confirmed leaves a valid record", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.nextLaunch = { bootAfterMs: null };
+    host.at(10_000, () => { host.killLingerMs = 120_000; });
+    await rejects(engine.restart({ lease: first.lease, bootTimeoutSeconds: 30 }), "LEASE_NOT_GONE");
+    assert.ok(["failed", "stopping"].includes(record("Pixel").state as string));
+  });
+
+  test("a guarded start whose reservation another section removed still succeeds once registered", async () => {
+    host.addAvd("Pixel");
+    // Another operation's reconcile (R1) removes the registered reservation mid-wait.
+    const t0 = host.now();
+    host.nextLaunch = { registerAfterMs: 2_500 };
+    host.at(2_600, () => rmSync(join(root, "leases", "Pixel.json")));
+    const started = await engine.startOrdinary({ name: "Pixel", bootTimeoutSeconds: 180 });
+    assert.equal(started.started, true);
+    assert.ok(host.now() - t0 < 60_000, `waited ${host.now() - t0} ms`);
+  });
+
+  test("an SDK command whose helper never reports leaves no record", async () => {
+    host.addAvd("Pixel");
+    host.sdkHelperFails = true;
+    await rejects(engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]), "LEASE_HELPER_UNAVAILABLE");
+    assert.equal(records().length, 0);
+  });
+
+  test("an SDK command that leaves inconsistent AVD files keeps its record for recover", async () => {
+    host.addAvd("Pixel");
+    engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]), sdkFilesConsistent: async () => false });
+    await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]);
+    const saved = record("Pixel") as Record<string, any>;
+    assert.equal(saved.kind, "sdk");
+    assert.deepEqual([saved.helper.pid, saved.child.pid, saved.pgid], [77, 78, 77]);
+  });
+
+  test("an offline device during check is an ADB query failure, and an unreadable boot on handoff is unconfirmed", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.emulator(first.serial)!.guestOk = false;
+    await rejects(engine.check({ lease: first.lease, serial: first.serial }), "ADB_QUERY_FAILED");
+    host.emulator(first.serial)!.guestOk = true;
+    await engine.release({ lease: first.lease });
+    host.emulator(first.serial)!.guestOk = false;
+    await rejects(acquire({ avd: "Pixel" }), "LEASE_BOOT_UNCONFIRMED");
+  });
+
+  test("a timed-out settings write may have applied; a timed-out SDK command fails after the file check", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("Other");
+    const started = await engine.startOrdinary({ name: "Pixel" });
+    const target = await engine.pinTarget({ handle: started.handle! });
+    host.heldTimesOut = true;
+    const error = await rejects(engine.writeDeviceSetting(target, { namespace: "global", key: "k", value: "1" }), "ADB_QUERY_FAILED");
+    assert.equal((error.details as Record<string, unknown>).mayHaveApplied, true);
+    await rejects(engine.sdkMutation("delete", "Other", "/sdk/avdmanager", ["delete", "avd", "-n", "Other"]), "LEASE_COMMAND_TIMEOUT");
+    assert.equal(records().length, 0);
   });
 });

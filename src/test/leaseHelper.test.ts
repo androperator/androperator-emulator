@@ -171,10 +171,14 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
         ["launch", "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--", "relative/program"],
         ["launch", "--lock-fd", "3", "--report-fd", "3", "--permit-fd", "5", "--exec-error-fd", "6", "--", "/bin/echo"],
         ["hold", "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6"],
+        // hold requires a positive time limit; launch takes none.
+        ["hold", "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--", "/bin/echo"],
+        ["hold", "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--timeout-ms", "0", "--", "/bin/echo"],
+        ["launch", "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--timeout-ms", "100", "--", "/bin/echo"],
         ["procinfo"],
         ["procinfo", "12", "x"],
         ["procinfo", "0"],
-        ["hold", "--lock-fd", "2", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--", "/bin/echo"],
+        ["hold", "--lock-fd", "2", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--timeout-ms", "100", "--", "/bin/echo"],
       ];
       for (const args of cases) {
         const result = spawnSync(releaseHelper, args, { stdio: ["ignore", "pipe", "pipe", fd, "pipe", "pipe", "pipe"], encoding: "utf8" });
@@ -476,6 +480,58 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       }
     });
 
+    test("a command past its time limit has its group terminated, then killed if it ignores SIGTERM", async () => {
+      for (const [script, signal] of [
+        ["/bin/sleep 30 & wait", 15],
+        ["trap '' TERM; /bin/sleep 30 & wait", 9],
+      ] as const) {
+        const fd = openLock();
+        await acquire(fd);
+        const started = Date.now();
+        const hold = startHandoff(releaseHelper, "hold", fd, ["/bin/sh", "-c", script], { timeoutMs: 300 });
+        closeSync(fd);
+        await hold.report.next();
+        const child = identity(await hold.report.next());
+        hold.grant();
+        assert.deepEqual(await hold.report.next(), { ok: true, role: "exit", timedOut: true, signal });
+        assert.equal((await hold.exit).code, 4);
+        assert.ok(Date.now() - started < (signal === 9 ? 15_000 : 5_000));
+        assert.deepEqual(groupMembers(child.pgid), []);
+        assert.equal(await lockFree(), true);
+      }
+    });
+
+    test("a descendant left in the group after the program exits is killed, so it cannot keep the lock", async () => {
+      const fd = openLock();
+      await acquire(fd);
+      const hold = startHandoff(releaseHelper, "hold", fd, ["/bin/sh", "-c", "/bin/sleep 30 & exit 0"]);
+      closeSync(fd);
+      await hold.report.next();
+      const child = identity(await hold.report.next());
+      hold.grant();
+      assert.deepEqual(await hold.report.next(), { ok: true, role: "exit", code: 0 });
+      assert.equal((await hold.exit).code, 0);
+      await waitFor(() => groupMembers(child.pgid).length === 0, "the group to empty");
+      assert.equal(await lockFree(), true);
+    });
+
+    test("the program starts with default signal handling and survives nothing sent to Node's group", async () => {
+      const fd = openLock();
+      await acquire(fd);
+      const hold = startHandoff(releaseHelper, "hold", fd, ["/bin/sh", "-c", "trap - TERM; /bin/sleep 30 & wait"], { timeoutMs: 60_000 });
+      closeSync(fd);
+      const helper = identity(await hold.report.next());
+      const child = identity(await hold.report.next());
+      const nodeGroup = Number(spawnSync("ps", ["-o", "pgid=", "-p", String(process.pid)], { encoding: "utf8" }).stdout.trim());
+      assert.notEqual(helper.pgid, nodeGroup, "the helper left Node's process group");
+      hold.grant();
+      // A terminal-style signal to the helper is ignored; the program's own TERM ends it.
+      process.kill(hold.child.pid!, "SIGTERM");
+      process.kill(child.pid, "SIGTERM");
+      assert.deepEqual(await hold.report.next(), { ok: true, role: "exit", signal: 15 });
+      assert.equal((await hold.exit).code, 143);
+    });
+
     test("refusal and exec failure never run the program", async () => {
       const ran = marker("hold-refused");
       for (const [program, refuse, code] of [
@@ -522,29 +578,13 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       assert.equal(await lockFree(), true);
     });
 
-    test("a writing descendant keeps the lock after the direct child exits and the helper reports", async () => {
-      const fd = openLock();
-      await acquire(fd);
-      const hold = startHandoff(releaseHelper, "hold", fd, ["/bin/sh", "-c", "/bin/sleep 30 & echo $!; exit 0"]);
-      closeSync(fd);
-      await hold.report.next();
-      const child = identity(await hold.report.next());
-      hold.grant();
-      const descendant = track(Number(await hold.stdout!.nextLine()));
-      assert.deepEqual(await hold.report.next(), { ok: true, role: "exit", code: 0 });
-      assert.equal((await hold.exit).code, 0);
-      // Recovery must refuse: the lock is busy and the recorded group is not empty.
-      assert.equal(await lockFree(), false);
-      assert.ok(groupMembers(child.pgid).includes(descendant));
-      process.kill(descendant, "SIGKILL");
-      await waitGone(descendant);
-      assert.equal(await lockFree(), true);
-    });
-
     test("a descendant that leaves the group still holds the lock", async () => {
       const fd = openLock();
       await acquire(fd);
-      const hold = startHandoff(releaseHelper, "hold", fd, ["/bin/sh", "-c", "/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); sleep 30' & echo $!; exit 0"]);
+      // The shell exits only after the descendant has left the group, so the helper's
+      // cleanup of the group cannot reach it.
+      const left = marker("left-group");
+      const hold = startHandoff(releaseHelper, "hold", fd, ["/bin/sh", "-c", `/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); close $f; sleep 30' "$0" & echo $!; while [ ! -e "$0" ]; do /bin/sleep 0.01; done; exit 0`, left]);
       closeSync(fd);
       await hold.report.next();
       const child = identity(await hold.report.next());

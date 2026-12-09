@@ -4,6 +4,7 @@ import type { AdbDevice, ShellResult } from "../../lease/adbSocket.js";
 import type { Endpoint } from "../../lease/endpoint.js";
 import type { AvdInfo, Binaries, HeldResult, LaunchOutcome, LaunchProgress, LaunchRequest, LeaseHost, LockSection, ProcInfo, PsEntry } from "../../lease/host.js";
 import type { ProcessIdentity } from "../../lease/records.js";
+import { fail } from "../../lease/errors.js";
 
 export interface FakeProcess {
   pid: number;
@@ -55,6 +56,10 @@ export class FakeLeaseHost implements LeaseHost {
   signals: Array<{ pgid: number; signal: string }> = [];
   nextLaunch: LaunchScript = {};
   adbFails = false;
+  /** The SDK command's lease-helper fails before reporting its identity. */
+  sdkHelperFails = false;
+  /** Held shell and SDK commands reach their time limit. */
+  heldTimesOut = false;
   psFails = false;
   /** After a console kill, the emulator lingers offline with a dead console for this long. */
   killLingerMs = 0;
@@ -138,11 +143,14 @@ export class FakeLeaseHost implements LeaseHost {
         return { ok: true, stdout: "", exitCode: 0 };
       },
       heldShell: async (serial, command) => {
+        if (this.heldTimesOut) return { ok: false, stdout: "", exitCode: -1, timedOut: true } as HeldResult;
         const result = await this.shell(serial, command);
         return { ok: result.exitCode === 0, stdout: result.stdout, exitCode: result.exitCode };
       },
       heldSdk: async (_program, _args, identified) => {
-        identified({ pid: 77, startSec: 1, startUsec: 1 }, 77);
+        if (this.sdkHelperFails) fail("LEASE_HELPER_UNAVAILABLE", "lease-helper hold did not report its identity");
+        identified({ pid: 77, startSec: 1, startUsec: 1 }, { pid: 78, startSec: 1, startUsec: 2 }, 77);
+        if (this.heldTimesOut) return { ok: false, stdout: "", exitCode: -1, timedOut: true } as HeldResult;
         return { ok: true, stdout: "", exitCode: 0 } as HeldResult;
       },
       launch: async (request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome> => {

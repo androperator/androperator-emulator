@@ -99,11 +99,12 @@ export function startHandoff(
   command: "launch" | "hold",
   lockFd: number,
   program: string[],
-  options: { env?: NodeJS.ProcessEnv; programStdout?: "pipe" | "ignore" } = {},
+  options: { env?: NodeJS.ProcessEnv; programStdout?: "pipe" | "ignore"; timeoutMs?: number } = {},
 ): Handoff {
+  const limit = command === "hold" ? ["--timeout-ms", String(options.timeoutMs ?? 60_000)] : [];
   const child = spawn(
     helper,
-    [command, "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--", ...program],
+    [command, "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", ...limit, "--", ...program],
     { stdio: ["ignore", options.programStdout ?? "pipe", "inherit", lockFd, "pipe", "pipe", "pipe"], env: options.env ?? process.env },
   );
   const permit = (child.stdio as unknown[])[5] as Writable;

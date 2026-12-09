@@ -87,11 +87,15 @@ export class LeaseStore {
   /** Atomic replace: temporary file in leases/, fsync, rename, fsync the directory. */
   write(record: LeaseFileRecord): string {
     const file = this.fileFor(record.avd);
+    const text = `${JSON.stringify(record, null, 2)}\n`;
+    // Never write what read() would call corrupt: such a record blocks its AVD until deleted by hand.
+    const checked = parseRecord(text, record.avd, file);
+    if (checked.kind === "corrupt") fail("LEASE_STORE_ERROR", `Refusing to write an invalid record for ${record.avd}: ${checked.reason}`, { file, reason: checked.reason });
     const temporary = join(this.leases, `.${record.avd}.${randomBytes(4).toString("hex")}.tmp`);
     try {
       const fd = openSync(temporary, "wx", 0o600);
       try {
-        writeSync(fd, `${JSON.stringify(record, null, 2)}\n`);
+        writeSync(fd, text);
         fsyncSync(fd);
       } finally {
         closeSync(fd);

@@ -45,6 +45,11 @@ const collect = (stream: Readable): Promise<string> => new Promise((resolve) => 
   stream.on("close", () => resolve(text));
 });
 
+/** Helper-enforced limits (docs/lease-protocol.md, "Held commands"). */
+const HELD_CLIENT_LIMIT_MS = 45_000;
+const SDK_LIMIT_MS = 120_000;
+const HOLD_TIMED_OUT = 4;
+
 export interface NodeHostOptions {
   helper: string;
   store: LeaseStore;
@@ -95,9 +100,10 @@ export class NodeHost implements LeaseHost {
     }
   }
 
-  private handoff(command: "launch" | "hold", fd: number, program: string[], stdout: number | "pipe", env?: Record<string, string>) {
+  private handoff(command: "launch" | "hold", fd: number, program: string[], stdout: number | "pipe", env?: Record<string, string>, timeoutMs?: number) {
+    const limit = timeoutMs === undefined ? [] : ["--timeout-ms", String(timeoutMs)];
     const child = spawn(this.options.helper,
-      [command, "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--", ...program],
+      [command, "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", ...limit, "--", ...program],
       { stdio: ["ignore", stdout, stdout === "pipe" ? "ignore" : stdout, fd, "pipe", "pipe", "pipe"], detached: command === "launch", env: { ...process.env, ...env } });
     const stdio = child.stdio as unknown[];
     const permit = stdio[5] as Writable;
@@ -114,36 +120,54 @@ export class NodeHost implements LeaseHost {
 
   private section(fd: number): LockSection {
     const host = this;
-    const held = async (program: string[], identified?: (helper: ProcessIdentity, pgid: number) => void): Promise<HeldResult> => {
-      const h = this.handoff("hold", fd, program, "pipe");
-      const helper = await h.report.next();
-      const child = await h.report.next();
-      if (!helper?.ok || !child?.ok) { h.refuse(); fail("LEASE_HELPER_UNAVAILABLE", "lease-helper hold did not report its identity"); }
-      identified?.({ pid: helper.pid as number, startSec: helper.startSec as number, startUsec: helper.startUsec as number }, child.pgid as number);
+    const held = async (program: string[], timeoutMs: number, identified?: (helper: ProcessIdentity, child: ProcessIdentity, pgid: number) => void): Promise<HeldResult> => {
+      const h = this.handoff("hold", fd, program, "pipe", undefined, timeoutMs);
+      try {
+        const helper = await h.report.next();
+        const child = await h.report.next();
+        if (!helper?.ok || !child?.ok) fail("LEASE_HELPER_UNAVAILABLE", "lease-helper hold did not report its identity");
+        identified?.(
+          { pid: helper.pid as number, startSec: helper.startSec as number, startUsec: helper.startUsec as number },
+          { pid: child.pid as number, startSec: child.startSec as number, startUsec: child.startUsec as number },
+          child.pgid as number,
+        );
+      } catch (error) {
+        // Refuse permission so the helper exits and releases its copy of the fleet lock.
+        h.refuse();
+        throw error;
+      }
       h.grant();
       const [stdout, execError] = await Promise.all([h.stdout, h.execError]);
       await new Promise((resolve) => h.child.exitCode !== null ? resolve(null) : h.child.on("exit", resolve));
       if (execError.trim()) return { ok: false, stdout: "", exitCode: 127 };
+      // Exit status 4: the helper terminated the command's group at its time limit.
+      if (h.child.exitCode === HOLD_TIMED_OUT) return { ok: false, stdout, exitCode: -1, timedOut: true };
       const line = stdout.trim().split("\n").pop() ?? "";
       try {
         const parsed = JSON.parse(line) as HeldResult;
-        return { ok: parsed.ok === true, stdout: String(parsed.stdout ?? ""), exitCode: Number(parsed.exitCode ?? -1) };
+        return { ok: parsed.ok === true, stdout: String(parsed.stdout ?? ""), exitCode: Number(parsed.exitCode ?? -1), timedOut: parsed.timedOut === true };
       } catch {
         return { ok: h.child.exitCode === 0, stdout, exitCode: h.child.exitCode ?? -1 };
       }
     };
     return {
-      heldConsoleKill: (serial) => held([process.execPath, HELD_CLIENT, "kill", serial.replace("emulator-", "")]),
-      heldShell: (serial, command) => held([process.execPath, HELD_CLIENT, "shell", String(host.endpoint.port), serial, command]),
-      heldSdk: (program, args, identified) => held([program, ...args], identified),
+      heldConsoleKill: (serial) => held([process.execPath, HELD_CLIENT, "kill", serial.replace("emulator-", "")], HELD_CLIENT_LIMIT_MS),
+      heldShell: (serial, command) => held([process.execPath, HELD_CLIENT, "shell", String(host.endpoint.port), serial, command], HELD_CLIENT_LIMIT_MS),
+      heldSdk: (program, args, identified) => held([program, ...args], SDK_LIMIT_MS, identified),
       async launch(request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome> {
         const log = openSync(request.log, "a", 0o600);
         try {
           const h = host.handoff("launch", fd, [request.program, ...request.args], log, request.env);
-          const report = await h.report.next();
-          if (!report?.ok) { h.refuse(); fail("LEASE_HELPER_UNAVAILABLE", `lease-helper launch failed: ${JSON.stringify(report)}`); }
-          progress.identified({ pid: report.pid as number, pgid: report.pgid as number, startSec: report.startSec as number, startUsec: report.startUsec as number });
-          progress.granted();
+          try {
+            const report = await h.report.next();
+            if (!report?.ok) fail("LEASE_HELPER_UNAVAILABLE", `lease-helper launch failed: ${JSON.stringify(report)}`);
+            progress.identified({ pid: report.pid as number, pgid: report.pgid as number, startSec: report.startSec as number, startUsec: report.startUsec as number });
+            progress.granted();
+          } catch (error) {
+            // Refuse permission so the helper exits and releases its copy of the fleet lock.
+            h.refuse();
+            throw error;
+          }
           h.grant();
           const execError = (await h.execError).trim();
           h.child.unref();

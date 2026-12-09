@@ -3,7 +3,7 @@ import { fail, isFailure, type LeaseFailure } from "./errors.js";
 import type { AvdInfo, LeaseHost } from "./host.js";
 import { Section, MARKER, iso, type DeviceState, type Placed } from "./core.js";
 import type { ContainmentAllowlist } from "./containment.js";
-import { sameSession, type Launch, type LeaseFileRecord, type LeaseRecord, type Owner, type Session, type ProcessIdentity } from "./records.js";
+import { sameSession, withState, type Launch, type LeaseFileRecord, type LeaseRecord, type Owner, type Session, type ProcessIdentity } from "./records.js";
 import type { LeaseStore, StoredRecord } from "./store.js";
 
 export const LEASE_START_OPTIONS = ["-no-snapshot"];
@@ -136,7 +136,7 @@ export class LeaseEngine {
 
     if (record?.kind === "idle") {
       if (record.endpoint !== this.host.endpoint.key) return { kind: "blocked", failure: failure("LEASE_ENDPOINT_MISMATCH", `${avd.name} is idle on another ADB server`, { recorded: record.endpoint }) };
-      if (await s.see.inSession(record.serial, record.path, record.session, s.records) && portOk(record.serial)) return { kind: "handoff", idle: stored };
+      if (await s.inRecordedSession(record) && portOk(record.serial)) return { kind: "handoff", idle: stored };
       replaced = stored;
     } else if (record?.kind === "lease") {
       const stale = s.staleReason(record);
@@ -283,7 +283,7 @@ export class LeaseEngine {
       update((l) => { l.phase = "exec-failed"; });
       const stored = s.find(id)!;
       if (opts.createdHere) s.remove(stored);
-      else s.write({ ...(stored.record as LeaseRecord), state: "failed", note: "launch failed to exec" } as LeaseFileRecord);
+      else s.write(withState(stored.record, "failed", { note: "launch failed to exec" }));
       fail("EMULATOR_START_FAILED", `The emulator failed to start (errno ${outcome.errno})`, { errno: outcome.errno });
     }
     update((l) => { l.phase = "possibly-launched"; });
@@ -305,8 +305,10 @@ export class LeaseEngine {
             if (prop.exitCode === 0 && prop.stdout.trim() === "1") return true;
           }
         }
-      } catch {
-        // Not up yet.
+      } catch (error) {
+        // A replaced or removed record ends the wait: its caller decides what that means.
+        if (isFailure(error) && (error.code === "LEASE_NOT_FOUND" || error.code === "LEASE_STORE_ERROR")) throw error;
+        // Otherwise the device is not up yet.
       }
       if (this.host.now() >= end) return false;
       await this.host.sleep(3_000);
@@ -365,13 +367,13 @@ export class LeaseEngine {
             s.write(idle);
             if (idle.avd === record.avd) { /* same file: the idle record replaced the lease */ } else s.remove(current);
           } else {
-            s.write({ ...record, state: "failed", session: null, note: message } as unknown as LeaseFileRecord);
+            s.write(withState(record as LeaseFileRecord, "failed", { session: null, note: message }));
           }
           fail("LEASE_HANDOFF_FAILED", `${record.avd} could not be handed over: ${message}`, { lease: id });
         }
         const { expected: _e, ...rest } = record;
         void _e;
-        s.write({ ...rest, state: "failed", session: null, note: message } as LeaseFileRecord);
+        s.write(withState(rest as LeaseFileRecord, "failed", { session: null, note: message }));
         fail(code, `${message}; lease ${id} marked failed`, { lease: id });
       };
       let session: Session;
@@ -380,7 +382,7 @@ export class LeaseEngine {
         if (!listed.some((entry) => entry.serial === record.serial)) return giveUp("LEASE_BOOT_UNCONFIRMED", `${record.serial} does not run ${record.avd}`);
         if (record.launch && !(await s.see.ownLaunchRegistered(record, s.records))) return giveUp("LEASE_BOOT_UNCONFIRMED", `${record.serial} is not served by this lease's launch`);
         const before = await s.see.bootId(record.serial);
-        const write = await this.host.shell(record.serial, `echo ${id} > ${MARKER} && cat ${MARKER}`);
+        const write = await s.see.shell(record.serial, `echo ${id} > ${MARKER} && cat ${MARKER}`);
         if (write.exitCode !== 0 || write.stdout.trim() !== id) return giveUp("LEASE_MARKER_FAILED", `Could not write the lease marker on ${record.serial}`);
         const after = await s.see.bootId(record.serial);
         if (after !== before) return giveUp("LEASE_BOOT_UNCONFIRMED", `${record.serial} rebooted during finalization`);
@@ -416,7 +418,7 @@ export class LeaseEngine {
       if (record.state !== "booting") return timeout();
       const finishWithoutDevice = () => {
         const current = s.find(id)!;
-        if (restarted) s.write({ ...(current.record as LeaseRecord), state: "failed", session: null, note: "boot timed out" } as unknown as LeaseFileRecord);
+        if (restarted) s.write(withState(current.record, "failed", { session: null, note: "boot timed out" }));
         else s.remove(current);
       };
       let state: DeviceState | "cannot-tell";
@@ -432,7 +434,7 @@ export class LeaseEngine {
       }
       const { expected: _e, ...rest } = record;
       void _e;
-      s.write({ ...rest, state: "failed", session: null, note: "boot timed out" } as LeaseFileRecord);
+      s.write(withState(rest as LeaseFileRecord, "failed", { session: null, note: "boot timed out" }));
       return timeout({ recover: true });
     }, { exempt: true });
   }
@@ -465,7 +467,7 @@ export class LeaseEngine {
       if (process.identity.pid !== record.session.process.pid || process.identity.startSec !== record.session.process.startSec || process.identity.startUsec !== record.session.process.startUsec) {
         fail("LEASE_WRONG_DEVICE", `${record.serial} is served by another emulator process`, { lease: record.id });
       }
-      const marker = await this.host.shell(record.serial, `cat ${MARKER} 2>/dev/null`);
+      const marker = await s.see.shell(record.serial, `cat ${MARKER} 2>/dev/null`);
       if (marker.stdout.trim() !== record.id) fail("LEASE_MARKER_MISMATCH", `The marker on ${record.serial} names another lease`, { lease: record.id });
       let bootId: string;
       try { bootId = await s.see.bootId(record.serial); } catch (error) { fail("LEASE_BOOT_UNCONFIRMED", (error as LeaseFailure).message, { lease: record.id }); }
@@ -510,7 +512,7 @@ export class LeaseEngine {
       const done = (stopped: boolean) => ({ released: record.id, avd: record.avd, stopped });
       const notGone = (current: StoredRecord) => {
         const latest = s.find(current.record.id);
-        if (latest && latest.record.state !== "stopping") s.write({ ...(latest.record as LeaseRecord), state: "failed", note: "not confirmed gone" } as LeaseFileRecord);
+        if (latest && latest.record.state !== "stopping") s.write(withState(latest.record, "failed", { note: "not confirmed gone" }));
         fail("LEASE_NOT_GONE", `${record.avd} is not confirmed gone; the lease is kept`, { lease: record.id, recover: true });
       };
       if (record.state === "stopping") {
@@ -540,7 +542,7 @@ export class LeaseEngine {
           s.remove(s.find(record.id)!);
           return done(true);
         case "own-unregistered":
-          s.write({ ...record, state: "failed", note: "launch never registered" } as LeaseFileRecord);
+          s.write(withState(record as LeaseFileRecord, "failed", { note: "launch never registered" }));
           return fail("LEASE_NOT_GONE", `${record.avd}'s launch never registered; run lease recover`, { lease: record.id, recover: true });
         case "foreign":
           s.remove(stored);
@@ -578,7 +580,7 @@ export class LeaseEngine {
         } else if (state === "ours" || state === "own-registered") {
           if (!(await s.stop(stored, state))) notGone();
         } else if (state === "own-unregistered") {
-          s.write({ ...(s.find(record.id)!.record as LeaseRecord), state: "failed", note: "launch never registered" } as LeaseFileRecord);
+          s.write(withState(s.find(record.id)!.record, "failed", { note: "launch never registered" }));
           return fail("LEASE_NOT_GONE", `${record.avd}'s launch never registered; run lease recover`, { lease: record.id, recover: true });
         } else if (state === "foreign") {
           fail("LEASE_WRONG_DEVICE", `${record.avd} now runs another emulator; leaving it alone`, { lease: record.id });
@@ -767,7 +769,7 @@ export class LeaseEngine {
       let replaced: StoredRecord | undefined;
       if (record?.kind === "lease") fail("LEASE_HELD", `${avd.name} is leased; use start ${avd.name} --lease ID`, { lease: record.id });
       if (record?.kind === "idle") {
-        if (await s.see.inSession(record.serial, record.path, record.session, s.records)) {
+        if (await s.inRecordedSession(record)) {
           s.remove(stored);
           return { existing: record.serial };
         }
@@ -791,7 +793,12 @@ export class LeaseEngine {
       return { id: ordinary.id, launch: launched, serial: ordinary.serial, path: avd.path };
     });
     if ("existing" in claim) return { avdName: request.name, serial: claim.existing as string, booted: false, started: false, handle: null };
-    const registered = await this.awaitBoot(claim.id!, claim.launch!.id, claim.serial!, claim.path!, timeoutMs, false);
+    // If another section removed the reservation (R1 found the launch registered), the
+    // continuation below decides by the launch handle's identity.
+    const registered = await this.awaitBoot(claim.id!, claim.launch!.id, claim.serial!, claim.path!, timeoutMs, false).catch((error) => {
+      if (isFailure(error) && error.code === "LEASE_NOT_FOUND") return true;
+      throw error;
+    });
     const handle = { avd: request.name, path: claim.path!, serial: claim.serial!, launch: { pid: claim.launch!.pid!, startSec: claim.launch!.startSec!, startUsec: claim.launch!.startUsec!, pgid: claim.launch!.pgid! } };
     await this.section(async (s) => {
       const stored = s.find(claim.id!);
@@ -813,7 +820,7 @@ export class LeaseEngine {
           s.remove(s.find(record.id)!);
           fail("EMULATOR_START_FAILED", `${request.name} did not register in time`);
         }
-        s.write({ ...record, state: "failed" } as LeaseFileRecord);
+        s.write(withState(record as LeaseFileRecord, "failed"));
         fail("EMULATOR_START_FAILED", `${request.name} did not register in time`, { recover: true });
       }
       if (!registered || !(await this.handleRegistered(s, handle))) fail("EMULATOR_START_FAILED", `${request.name}'s start was superseded`);
@@ -930,16 +937,21 @@ export class LeaseEngine {
       if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} is reserved`, { record: record.id });
       if (avd && (await s.see.isRunning(avd.path, s.records))) fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
       const now = this.host.now();
-      const sdk = {
-        schema: 2, kind: "sdk", id: `res-${this.host.randomHex()}`, avd: name, path, state: "writing", endpoint: this.host.endpoint.key,
-        note: null, createdAt: iso(now), updatedAt: iso(now), operation, name, helper: { pid: 1, startSec: 0, startUsec: 0 }, child: null, pgid: 1,
-        hostBoot: await this.host.hostBoot(),
-      } as LeaseFileRecord;
-      s.replace(stored, sdk);
-      const result = await s.lock.heldSdk(program, args, (helper, pgid) => {
-        s.write({ ...(s.find(sdk.id)!.record as object), helper, pgid } as LeaseFileRecord);
+      const hostBoot = await this.host.hostBoot();
+      let sdk: Extract<LeaseFileRecord, { kind: "sdk" }> | undefined;
+      // The record is written once the helper reports real identities, before it is
+      // granted permission: nothing runs before then, so a helper that fails to report
+      // leaves no record behind.
+      const result = await s.lock.heldSdk(program, args, (helper, child, pgid) => {
+        sdk = {
+          schema: 2, kind: "sdk", id: `res-${this.host.randomHex()}`, avd: name, path, state: "writing", endpoint: this.host.endpoint.key,
+          note: null, createdAt: iso(now), updatedAt: iso(now), operation, name, helper, child, pgid, hostBoot,
+        };
+        s.replace(stored, sdk);
       });
-      s.remove(s.find(sdk.id)!);
+      // Reconcile the AVD files: an inconsistent result keeps the record for recover to report.
+      if (sdk && (await (this.deps.sdkFilesConsistent ?? (async () => true))(sdk))) s.remove(s.find(sdk.id)!);
+      if (result.timedOut) fail("LEASE_COMMAND_TIMEOUT", `${operation} ${name} reached its time limit and was terminated`, { recover: !!(sdk && s.find(sdk.id)) });
       return result;
     });
   }
@@ -982,6 +994,8 @@ export class LeaseEngine {
       }
       if (!(await s.see.inSession(target.serial, target.path, target.session, s.records).catch(() => false))) changed();
       const result = await s.lock.heldShell(target.serial, `settings put ${setting.namespace} ${setting.key} '${setting.value}'`);
+      // A timed-out write may still land on the guest after the lock is released.
+      if (result.timedOut) fail("ADB_QUERY_FAILED", `settings put timed out on ${target.serial}; the setting is unknown`, { mayHaveApplied: true });
       if (!result.ok) fail("ADB_QUERY_FAILED", `settings put failed on ${target.serial}`, { exitCode: result.exitCode });
       return { serial: target.serial, ...setting };
     });

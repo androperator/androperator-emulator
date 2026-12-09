@@ -3,7 +3,7 @@
 import { fail, isFailure } from "./errors.js";
 import type { LeaseHost, LockSection } from "./host.js";
 import { Observation } from "./observe.js";
-import { portOfSerial, type Launch, type LeaseFileRecord, type ProcessIdentity, type Session } from "./records.js";
+import { portOfSerial, withState, type Launch, type LeaseFileRecord, type ProcessIdentity, type Session } from "./records.js";
 import type { LeaseStore, StoredRecord, Fleet } from "./store.js";
 import type { ContainmentAllowlist } from "./containment.js";
 
@@ -74,6 +74,22 @@ export class Section {
 
   // --- classification -------------------------------------------------------
 
+  /**
+   * Is the record's device in its recorded session? A fleet-wide ADB or `ps` failure is
+   * ADB_QUERY_FAILED; failing to read this device's boot ID or serving process is
+   * LEASE_BOOT_UNCONFIRMED.
+   */
+  async inRecordedSession(record: { serial: string; path: string; session: Session }): Promise<boolean> {
+    await this.see.adb();
+    await this.see.ps();
+    try {
+      return await this.see.inSession(record.serial, record.path, record.session, this.records);
+    } catch (error) {
+      if (isFailure(error)) fail("LEASE_BOOT_UNCONFIRMED", error.message, error.details);
+      throw error;
+    }
+  }
+
   async deviceState(record: Placed): Promise<DeviceState> {
     const records = this.records;
     const launch = "launch" in record ? (record.launch as Launch | null) : null;
@@ -84,12 +100,9 @@ export class Section {
     if (launch && !launch.registered && (await this.see.ownLaunchRegistered(placedFirst, records))) await this.noteRegistered(record);
     if (record.session) {
       try {
-        if (await this.see.inSession(record.serial, record.path, record.session, records)) return "ours";
+        if (await this.inRecordedSession(record as Placed & { session: Session })) return "ours";
       } catch (error) {
-        if (record.state !== "stopping") {
-          if (isFailure(error)) fail("LEASE_BOOT_UNCONFIRMED", error.message, error.details);
-          throw error;
-        }
+        if (record.state !== "stopping") throw error;
       }
     }
     const placed = { ...record, launch } as Placed & { launch: Launch | null };
@@ -155,28 +168,17 @@ export class Section {
     const stored = this.find(given.record.id) ?? given;
     const record = stored.record as Placed;
     const now = iso(this.host.now());
-    let next: LeaseFileRecord;
-    if (record.kind === "idle") {
-      const { releasedBy: _released, ...rest } = record;
-      void _released;
-      next = { ...rest, kind: "ordinary", state: "stopping", id: `res-${this.host.randomHex()}`, launch: null, stoppingSince: now } as LeaseFileRecord;
-    } else if (record.state === "stopping") {
-      return stored;
-    } else if (record.kind === "lease") {
-      const { expected: _expected, ...rest } = record as Placed & { expected?: unknown };
-      void _expected;
-      next = { ...rest, state: "stopping", stoppingSince: now } as LeaseFileRecord;
-    } else {
-      const ordinary = record as Extract<LeaseFileRecord, { kind: "ordinary" }>;
-      next = { ...ordinary, state: "stopping", stoppingSince: now } as LeaseFileRecord;
-      if (ordinary.launch === null) delete (next as { deadline?: string }).deadline;
-    }
+    if (record.state === "stopping") return stored;
+    // An idle record becomes an ordinary reservation, with a new id and no launch.
+    const next = record.kind === "idle"
+      ? withState({ ...record, kind: "ordinary", id: `res-${this.host.randomHex()}`, launch: null, replaces: null } as unknown as LeaseFileRecord, "stopping", { stoppingSince: now })
+      : withState(record, "stopping", { stoppingSince: now });
     this.write(next);
     return this.fleet.records.find((s) => s.record.id === next.id)!;
   }
 
   async clearMarker(serial: string, leaseId: string): Promise<void> {
-    const result = await this.host.shell(serial, `if [ "$(cat ${MARKER} 2>/dev/null)" = "${leaseId}" ]; then rm -f ${MARKER}; fi`);
+    const result = await this.see.shell(serial, `if [ "$(cat ${MARKER} 2>/dev/null)" = "${leaseId}" ]; then rm -f ${MARKER}; fi`);
     if (result.exitCode !== 0) fail("ADB_QUERY_FAILED", `Could not clear the lease marker on ${serial}`, { serial });
   }
 

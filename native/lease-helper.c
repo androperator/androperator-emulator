@@ -8,12 +8,13 @@
  *   lease-helper version
  *   lease-helper lock   --fd N --timeout-ms T
  *   lease-helper launch --lock-fd N --report-fd R --permit-fd P --exec-error-fd E -- /abs/program [args...]
- *   lease-helper hold   --lock-fd N --report-fd R --permit-fd P --exec-error-fd E -- /abs/program [args...]
+ *   lease-helper hold   --lock-fd N --report-fd R --permit-fd P --exec-error-fd E --timeout-ms T -- /abs/program [args...]
  *   lease-helper procinfo PID [PID...]
  *
  * Exit codes: 0 success, 1 lock timeout, 2 usage or setup error, 3 permission refused
- * (parent closed the permit pipe without granting), 127 exec failed. `hold` otherwise
- * exits with the program's status, or 128 + signal.
+ * (parent closed the permit pipe without granting), 4 held command timed out (its group
+ * was terminated), 127 exec failed. `hold` otherwise exits with the program's status, or
+ * 128 + signal.
  *
  * macOS on Apple silicon only; see docs in the package README.
  */
@@ -35,6 +36,7 @@
 #define EXIT_TIMEOUT 1
 #define EXIT_USAGE 2
 #define EXIT_REFUSED 3
+#define EXIT_HOLD_TIMEOUT 4
 #define EXIT_EXEC_FAILED 127
 
 #ifdef LEASE_HELPER_TEST_HOOKS
@@ -266,12 +268,12 @@ static int command_lock(int argc, char **argv) {
 }
 
 struct handoff {
-    long lock_fd, report_fd, permit_fd, exec_error_fd;
+    long lock_fd, report_fd, permit_fd, exec_error_fd, timeout_ms;
     char **program;
 };
 
 static int parse_handoff(int argc, char **argv, struct handoff *h) {
-    h->lock_fd = h->report_fd = h->permit_fd = h->exec_error_fd = -1;
+    h->lock_fd = h->report_fd = h->permit_fd = h->exec_error_fd = h->timeout_ms = -1;
     h->program = NULL;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) { h->program = &argv[i + 1]; break; }
@@ -279,7 +281,8 @@ static int parse_handoff(int argc, char **argv, struct handoff *h) {
         long *slot = strcmp(argv[i], "--lock-fd") == 0 ? &h->lock_fd
                    : strcmp(argv[i], "--report-fd") == 0 ? &h->report_fd
                    : strcmp(argv[i], "--permit-fd") == 0 ? &h->permit_fd
-                   : strcmp(argv[i], "--exec-error-fd") == 0 ? &h->exec_error_fd : NULL;
+                   : strcmp(argv[i], "--exec-error-fd") == 0 ? &h->exec_error_fd
+                   : strcmp(argv[i], "--timeout-ms") == 0 ? &h->timeout_ms : NULL;
         if (slot == NULL) return -1;
         *slot = parse_number(argv[++i]);
     }
@@ -298,7 +301,7 @@ static int parse_handoff(int argc, char **argv, struct handoff *h) {
  * succeeds and never after; the program runs in a new process group led by this PID. */
 static int command_launch(int argc, char **argv) {
     struct handoff h;
-    if (parse_handoff(argc, argv, &h) != 0) return usage("launch " HANDOFF_USAGE);
+    if (parse_handoff(argc, argv, &h) != 0 || h.timeout_ms != -1) return usage("launch " HANDOFF_USAGE);
     int report = (int)h.report_fd, permit = (int)h.permit_fd, exec_error = (int)h.exec_error_fd;
     /* A session leader already leads its own group, and setpgid would fail with EPERM. */
     if (getpgrp() != getpid() && setpgid(0, 0) != 0) return setup_error(report, "setpgid", errno);
@@ -312,18 +315,55 @@ static int command_launch(int argc, char **argv) {
     return EXIT_EXEC_FAILED;
 }
 
+/* Waits up to `ms` for the child to exit, without reaping it: as a zombie it keeps its
+ * PID and process group from being reused. 1 exited, 0 still running, -1 error. */
+static int wait_for(pid_t child, long ms) {
+    struct timespec now, deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += ms / 1000;
+    deadline.tv_nsec += (ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    for (;;) {
+        siginfo_t info;
+        memset(&info, 0, sizeof info);
+        if (waitid(P_PID, (id_t)child, &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
+            /* macOS can report a stopped or continued child here despite WEXITED alone. */
+            if (info.si_pid == child && (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED)) return 1;
+        } else if (errno != EINTR) {
+            return -1;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) return 0;
+        struct timespec pause = {0, 10 * 1000000L};
+        nanosleep(&pause, NULL);
+    }
+}
+
 /* hold: run the program as a child in its own process group. The child and all its
  * descendants inherit the lock (deliberately not close-on-exec), so the fleet lock stays
- * held while any of them lives, even after this helper and Node exit. */
+ * held while any of them lives, even after this helper and Node exit. The helper leaves
+ * Node's session and ignores terminal and termination signals, so it outlives Node to
+ * enforce the time limit: past --timeout-ms it sends SIGTERM to the child's group, then
+ * SIGKILL after 5 s. When the child exits, any member left in its group gets SIGKILL.
+ * The child is unreaped until then, so its PID and group are not reused. */
 static int command_hold(int argc, char **argv) {
     struct handoff h;
-    if (parse_handoff(argc, argv, &h) != 0) return usage("hold " HANDOFF_USAGE);
+    if (parse_handoff(argc, argv, &h) != 0 || h.timeout_ms <= 0) return usage("hold " HANDOFF_USAGE " --timeout-ms T (positive)");
     int lock = (int)h.lock_fd, report = (int)h.report_fd, permit = (int)h.permit_fd, exec_error = (int)h.exec_error_fd;
     if (close_others_on_exec(lock) != 0 || set_cloexec(lock, 0) != 0) return setup_error(report, "cloexec", errno);
+    /* A session leader already leads its own session, and setsid would fail with EPERM. */
+    if (getsid(0) != getpid() && setsid() < 0) return setup_error(report, "setsid", errno);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
     if (report_identity(report, "helper") != 0) return setup_error(report, "identity", errno);
     pid_t child = fork();
     if (child < 0) return setup_error(report, "fork", errno);
     if (child == 0) {
+        /* The program gets default dispositions back. */
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
         if (setpgid(0, 0) != 0) { setup_error(report, "setpgid", errno); _exit(EXIT_USAGE); }
         if (report_identity(report, "child") != 0) { setup_error(report, "identity", errno); _exit(EXIT_USAGE); }
         close(report);
@@ -337,10 +377,27 @@ static int command_hold(int argc, char **argv) {
     close(permit);
     pause_point("hold-waiting");
     int status;
+    char json[128];
+    /* The child stays unreaped until its group has been cleared, so its PID and group ID
+     * name only this group whenever the helper signals it. */
+    int r = wait_for(child, h.timeout_ms);
+    if (r < 0) return setup_error(report, "waitid", errno);
+    int timed_out = r == 0;
+    if (timed_out) {
+        killpg(child, SIGTERM);
+        if (wait_for(child, 5000) < 0) return setup_error(report, "waitid", errno);
+    }
+    /* Members left behind (a descendant of an exited child, or one that ignored SIGTERM)
+     * would keep the inherited lock: end them before reaping. */
+    killpg(child, SIGKILL);
     while (waitpid(child, &status, 0) < 0) {
         if (errno != EINTR) return setup_error(report, "waitpid", errno);
     }
-    char json[128];
+    if (timed_out) {
+        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"timedOut\":true,\"signal\":%d}", WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+        emit(report, json);
+        return EXIT_HOLD_TIMEOUT;
+    }
     if (WIFSIGNALED(status)) {
         snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"signal\":%d}", WTERMSIG(status));
         emit(report, json);
