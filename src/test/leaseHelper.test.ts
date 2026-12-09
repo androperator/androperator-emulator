@@ -546,6 +546,55 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       assert.equal(await lockFree(), true);
     });
 
+    // The test build's LEASE_HELPER_SPARE_GROUP skips the helper's group SIGKILLs, standing
+    // in for members that survive SIGKILL (an uninterruptible kernel wait).
+    const spare = { ...process.env, LEASE_HELPER_SPARE_GROUP: "1" };
+
+    test("a group member that survives the kills is reported, and the exited child is not counted", async () => {
+      const fd = openLock();
+      await acquire(fd);
+      const hold = startHandoff(testHelper, "hold", fd, ["/bin/sh", "-c", "/bin/sleep 30 & exit 0"], { env: spare });
+      closeSync(fd);
+      await hold.report.next();
+      const child = identity(await hold.report.next());
+      hold.grant();
+      try {
+        assert.deepEqual(await hold.report.next(), { ok: true, role: "exit", code: 0, groupSurvivors: 1 });
+        await hold.exit;
+      } finally {
+        try { process.kill(-child.pgid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    });
+
+    test("a child that survives the kills is left unreaped and the helper still reports and exits", async () => {
+      const fd = openLock();
+      await acquire(fd);
+      const hold = startHandoff(testHelper, "hold", fd, ["/usr/bin/perl", "-e", '$SIG{TERM}="IGNORE"; sleep 30'], { env: spare, timeoutMs: 300 });
+      closeSync(fd);
+      await hold.report.next();
+      const child = identity(await hold.report.next());
+      hold.grant();
+      try {
+        // SIGTERM grace (5 s) plus the SIGKILL retries (5 s) come first.
+        assert.deepEqual(await hold.report.next(15_000), { ok: true, role: "exit", timedOut: true, groupSurvivors: 1 });
+        assert.equal((await hold.exit).code, 4);
+      } finally {
+        try { process.kill(-child.pgid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    });
+
+    test("a command whose group empties reports no survivors", async () => {
+      const fd = openLock();
+      await acquire(fd);
+      const hold = startHandoff(releaseHelper, "hold", fd, ["/bin/sh", "-c", "/bin/sleep 30 & /bin/sleep 30 & /bin/sleep 30 & /bin/sleep 30 & exit 0"]);
+      closeSync(fd);
+      await hold.report.next();
+      await hold.report.next();
+      hold.grant();
+      assert.deepEqual(await hold.report.next(), { ok: true, role: "exit", code: 0 });
+      await hold.exit;
+    });
+
     test("refusal and exec failure never run the program", async () => {
       const ran = marker("hold-refused");
       for (const [program, refuse, code] of [

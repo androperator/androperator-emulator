@@ -340,20 +340,39 @@ static int wait_for(pid_t child, long ms) {
     }
 }
 
-/* Counts live (non-zombie) members of `pgid`, the unreaped child included until it has
- * exited (zombies hold no descriptors). */
-static int live_members(pid_t pgid) {
+/* Whether the unreaped child has exited (it is a zombie still holding its PID). */
+static int child_exited(pid_t child) {
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    return waitid(P_PID, (id_t)child, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == child;
+}
+
+/* Counts live members of the child's group, or -1 if the list cannot be read. Zombies
+ * hold no descriptors and are not counted: the child once it has exited, and any other
+ * member that proc_pidinfo can no longer describe (it fails with ESRCH for zombies)
+ * though kill(pid, 0) still finds it. */
+static int live_members(pid_t child) {
     pid_t pids[256];
-    /* The unreaped child keeps the group non-empty, so 0 (libproc's error result) means
-     * the list could not be read. */
-    int bytes = proc_listpgrppids(pgid, pids, (int)sizeof pids);
+    /* proc_listpids returns bytes. The unreaped child keeps the group non-empty, so 0
+     * means the list could not be read. */
+    int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)child, pids, (int)sizeof pids);
     if (bytes <= 0) return -1;
     int count = 0;
     for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
-        if (pids[i] == 0) continue;
+        pid_t pid = pids[i];
+        if (pid == 0) continue;
+        if (pid == child) {
+            if (!child_exited(child)) count++;
+            continue;
+        }
         struct proc_bsdinfo info;
-        if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, (int)sizeof info) == (int)sizeof info && info.pbi_status == SZOMB) continue;
-        count++;
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof info) == (int)sizeof info) {
+            if (info.pbi_status != SZOMB) count++;
+        } else if (kill(pid, 0) != 0) {
+            /* ESRCH: gone. EPERM: alive but not ours to describe (a setuid descendant). */
+            if (errno == EPERM) count++;
+        }
+        /* else: ours, present, but not describable, which is how a zombie looks */
     }
     return count;
 }
@@ -362,8 +381,13 @@ static int live_members(pid_t pgid) {
  * up to 5 s; a process forked while an earlier signal was delivered could miss it.
  * Returns the number of members still alive at the end. */
 static int clear_group(pid_t child) {
+    int spare = 0;
+#ifdef LEASE_HELPER_TEST_HOOKS
+    /* Test builds can skip the kills, standing in for members that survive SIGKILL. */
+    spare = getenv("LEASE_HELPER_SPARE_GROUP") != NULL;
+#endif
     for (int i = 0; i < 500; i++) {
-        killpg(child, SIGKILL);
+        if (!spare) killpg(child, SIGKILL);
         int left = live_members(child);
         if (left == 0) return 0;
         struct timespec pause = {0, 10 * 1000000L};
@@ -438,9 +462,7 @@ static int command_hold(int argc, char **argv) {
     int survivors = clear_group(child);
     char extra[48] = "";
     if (survivors > 0) snprintf(extra, sizeof extra, ",\"groupSurvivors\":%d", survivors);
-    siginfo_t done;
-    memset(&done, 0, sizeof done);
-    if (survivors > 0 && (waitid(P_PID, (id_t)child, &done, WEXITED | WNOHANG | WNOWAIT) != 0 || done.si_pid != child)) {
+    if (survivors > 0 && !child_exited(child)) {
         /* The child itself survived SIGKILL (an uninterruptible kernel wait): do not block
          * on it. Exit without reaping it and send no further signals. */
         snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"timedOut\":%s%s}", timed_out ? "true" : "false", extra);

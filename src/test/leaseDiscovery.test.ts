@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { discoverAvds, formFor, sdkFilesConsistent } from "../lease/discovery.js";
+import { realpathSync, unlinkSync } from "node:fs";
+import { discoverAvds, formFor, leaseAvdHome, sdkFilesConsistent } from "../lease/discovery.js";
 
 let home: string;
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), "lease-avds-")); });
@@ -47,4 +48,14 @@ test("SDK file consistency", () => {
   assert.equal(sdkFilesConsistent({ operation: "create", name: "Half" }, home), false);
   writeAvd("Whole", "x=1\n");
   assert.equal(sdkFilesConsistent({ operation: "create", name: "Whole" }, home), true);
+});
+
+test("the AVD home resolves symlinks, so it compares equal to discovered directories", () => {
+  const link = `${home}-link`;
+  symlinkSync(home, link);
+  try {
+    assert.equal(leaseAvdHome({ ANDROID_AVD_HOME: link }), realpathSync(home));
+  } finally {
+    unlinkSync(link);
+  }
 });

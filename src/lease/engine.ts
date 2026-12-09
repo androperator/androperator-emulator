@@ -280,7 +280,7 @@ export class LeaseEngine {
     };
     const launch = (s.require(id).record as { launch: Launch }).launch;
     const launched = s.lock.launch(
-      { program: launch.launcher.path, args: ["-avd", avd, "-port", String(port), ...launch.options], env: { ANDROID_ADB_SERVER_PORT: String(this.host.endpoint.port) }, log: launch.log },
+      { program: launch.launcher.path, args: ["-avd", avd, "-port", String(port), ...launch.options], env: { ANDROID_ADB_SERVER_PORT: String(this.host.endpoint.port), ANDROID_AVD_HOME: this.deps.avdHome }, log: launch.log },
       {
         identified: (identity) => update((l) => { l.pid = identity.pid; l.pgid = identity.pgid; l.startSec = identity.startSec; l.startUsec = identity.startUsec; l.phase = "identified"; }),
         granted: () => update((l) => { l.phase = "granted"; }),
@@ -868,7 +868,7 @@ export class LeaseEngine {
     const timeoutMs = (request.bootTimeoutSeconds ?? 180) * 1000;
     const claim = await this.section(async (s, avds) => {
       const avd = avds.find((a) => a.name === request.name);
-      if (!avd) fail("EMULATOR_START_FAILED", `No AVD named ${request.name}`, { name: request.name });
+      if (!avd) fail("EMULATOR_NOT_FOUND", `No AVD named ${request.name}`, { name: request.name });
       await this.reconcile(s, avd.path);
       this.conflictCheck(s, avd.path);
       const stored = s.of(avd.path).records[0];
@@ -1022,7 +1022,7 @@ export class LeaseEngine {
   async storageEdit(name: string, edit: () => void) {
     return this.section(async (s, avds) => {
       const avd = avds.find((a) => a.name === name);
-      if (!avd) fail("INVALID_ARGUMENT", `No AVD named ${name}`);
+      if (!avd) fail("EMULATOR_NOT_FOUND", `No AVD named ${name}`, { name });
       await this.reconcile(s, avd.path);
       this.conflictCheck(s, avd.path);
       const record = s.of(avd.path).records[0]?.record;
@@ -1063,11 +1063,13 @@ export class LeaseEngine {
       }
       if (operation === "create" && !avd) {
         // The directory create will write must belong to no other AVD, record or emulator.
-        const user = avds.find((a) => a.path === target);
+        // APFS is case-insensitive by default: compare directories without regard to case.
+        const same = (path: string) => path.toLowerCase() === target.toLowerCase();
+        const user = avds.find((a) => same(a.path));
         if (user) fail("INVALID_ARGUMENT", `${target} is the directory of ${user.name}`, { avd: user.name, path: target });
         await this.reconcile(s, target);
         this.conflictCheck(s, target);
-        if (s.of(target).records.length) fail("LEASE_RESERVED", `${target} has a record`, { path: target });
+        if (s.of(target).records.length || s.fleet.records.some((r) => same(r.record.path))) fail("LEASE_RESERVED", `${target} has a record`, { path: target });
         if (await s.see.isRunning(target, s.records)) fail("EMULATOR_ALREADY_RUNNING", `${target} is in use`);
       }
       const stored = avd ? s.of(avd.path).records[0] : undefined;
@@ -1088,7 +1090,7 @@ export class LeaseEngine {
           note: null, createdAt: iso(now), updatedAt: iso(now), operation, name, helper, child, pgid, hostBoot,
         };
         s.replace(stored, sdk);
-      });
+      }, { ANDROID_AVD_HOME: this.deps.avdHome });
       // Reconcile the AVD files: an inconsistent result keeps the record for recover to report.
       // Members left in the group after hold's kills may still write: keep the record for
       // R4 and recover. Otherwise the writer is gone; consistent files remove the record.
@@ -1118,7 +1120,7 @@ export class LeaseEngine {
       const listed = (await s.see.adb()).find((entry) => entry.serial === from.serial);
       if (!listed) fail("LEASE_TARGET_CHANGED", `${from.serial} is not listed`);
       if (listed.path === null) fail("EMULATOR_UNKNOWN_AVD", `${from.serial} runs ${listed.name}, an AVD this host does not define`, { serial: from.serial, name: listed.name });
-      if (s.of(listed.path).records.length || this.claimedElsewhere(s, from.serial, listed.name)) fail("LEASE_TARGET_CHANGED", `${listed.name} or ${from.serial} has a record`);
+      if (s.of(listed.path).records.length || s.of(listed.path).corrupt.length || this.claimedElsewhere(s, from.serial, listed.name)) fail("LEASE_TARGET_CHANGED", `${listed.name} or ${from.serial} has a record`);
       void avds;
       return { avd: listed.name, path: listed.path, serial: from.serial, session: await s.readSession(from.serial, listed.path), authority: { unleased: true } };
     }, { exempt: true });
@@ -1139,7 +1141,7 @@ export class LeaseEngine {
         const r = stored?.record;
         if (!r || r.kind !== "lease" || r.state !== "ready" || Date.parse(r.expiresAt) <= this.host.now()) changed();
       } else {
-        if (s.of(target.path).records.length || this.claimedElsewhere(s, target.serial, target.avd)) changed();
+        if (s.of(target.path).records.length || s.of(target.path).corrupt.length || this.claimedElsewhere(s, target.serial, target.avd)) changed();
         if (target.authority.launch && !(await s.see.matches(target.authority.launch))) changed();
       }
       if (!(await s.see.inSession(target.serial, target.path, target.session, s.records).catch(() => false))) changed();

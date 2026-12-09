@@ -70,7 +70,7 @@ export interface LockSection {
   /** Runs `lease-helper launch` with this section's lock descriptor. */
   launch(request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome>;
   /** Runs an SDK command as a held command; `identified` persists helper identity first. */
-  heldSdk(program: string, args: string[], identified: (helper: ProcessIdentity, child: ProcessIdentity, pgid: number) => void): Promise<HeldResult>;
+  heldSdk(program: string, args: string[], identified: (helper: ProcessIdentity, child: ProcessIdentity, pgid: number) => void, env?: Record<string, string>): Promise<HeldResult>;
 }
 
 export interface LeaseHost {

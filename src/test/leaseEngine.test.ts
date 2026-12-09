@@ -947,4 +947,35 @@ describe("engine review round 1", () => {
     await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]);
     assert.equal(record("Pixel").kind, "sdk");
   });
+
+  test("a guarded create compares its target directory without regard to case", async () => {
+    engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]), avdHome: "/AVDS" });
+    host.addAvd("Y", { path: "/avds/x.avd" });
+    await rejects(engine.sdkMutation("create", "X", "/sdk/avdmanager", ["create", "avd", "-n", "X"]), "INVALID_ARGUMENT");
+  });
+
+  test("emulators and SDK commands are told the AVD home the engine resolved", async () => {
+    host.addAvd("Pixel");
+    await acquire({ avd: "Pixel" });
+    assert.equal(host.lastLaunchEnv?.ANDROID_AVD_HOME, "/avds");
+    host.addAvd("Tablet");
+    await engine.sdkMutation("delete", "Tablet", "/sdk/avdmanager", ["delete", "avd", "-n", "Tablet"]);
+    assert.equal(host.lastSdkEnv?.ANDROID_AVD_HOME, "/avds");
+  });
+
+  test("a corrupt record filed under an alias blocks serial pins and settings writes", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("PixelAlias", { path: "/avds/Pixel.avd" });
+    host.runEmulator("Pixel", 5556);
+    const target = await engine.pinTarget({ serial: "emulator-5556" });
+    writeFileSync(join(root, "leases", "PixelAlias.json"), "{not json");
+    corruptExpected = true;
+    await rejects(engine.writeDeviceSetting(target, { namespace: "global", key: "k", value: "v" }), "LEASE_TARGET_CHANGED");
+    await rejects(engine.pinTarget({ serial: "emulator-5556" }), "LEASE_TARGET_CHANGED");
+  });
+
+  test("a guarded start or storage edit of an AVD that does not exist is EMULATOR_NOT_FOUND", async () => {
+    await rejects(engine.startOrdinary({ name: "Missing" }), "EMULATOR_NOT_FOUND");
+    await rejects(engine.storageEdit("Missing", () => undefined), "EMULATOR_NOT_FOUND");
+  });
 });

@@ -5,10 +5,14 @@ import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import type { AvdInfo } from "./host.js";
 
+/** The AVD home, with symlinks resolved so it compares equal to discovered directories
+ * (which are realpaths). The engine passes it on as ANDROID_AVD_HOME to every emulator
+ * launch and SDK command, so all of them use this one home. */
 export function leaseAvdHome(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.ANDROID_AVD_HOME?.trim()) return env.ANDROID_AVD_HOME.trim();
-  if (env.ANDROID_USER_HOME?.trim()) return join(env.ANDROID_USER_HOME.trim(), "avd");
-  return join(userInfo().homedir, ".android", "avd");
+  const home = env.ANDROID_AVD_HOME?.trim() ? env.ANDROID_AVD_HOME.trim()
+    : env.ANDROID_USER_HOME?.trim() ? join(env.ANDROID_USER_HOME.trim(), "avd")
+    : join(userInfo().homedir, ".android", "avd");
+  try { return realpathSync(home); } catch { return home; }
 }
 
 function readIni(path: string): Record<string, string> {

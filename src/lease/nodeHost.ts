@@ -150,8 +150,8 @@ export class NodeHost implements LeaseHost {
 
   private section(fd: number): LockSection {
     const host = this;
-    const held = async (program: string[], timeoutMs: number, identified?: (helper: ProcessIdentity, child: ProcessIdentity, pgid: number) => void): Promise<HeldResult> => {
-      const h = this.handoff("hold", fd, program, "pipe", undefined, timeoutMs);
+    const held = async (program: string[], timeoutMs: number, identified?: (helper: ProcessIdentity, child: ProcessIdentity, pgid: number) => void, env?: Record<string, string>): Promise<HeldResult> => {
+      const h = this.handoff("hold", fd, program, "pipe", env, timeoutMs);
       try {
         const helper = await h.report.next();
         const child = await h.report.next();
@@ -192,7 +192,7 @@ export class NodeHost implements LeaseHost {
     return {
       heldConsoleKill: (serial) => held([process.execPath, HELD_CLIENT, "kill", serial.replace("emulator-", "")], HELD_CLIENT_LIMIT_MS),
       heldShell: (serial, command) => held([process.execPath, HELD_CLIENT, "shell", String(host.endpoint.port), serial, command], HELD_CLIENT_LIMIT_MS),
-      heldSdk: (program, args, identified) => held([program, ...args], SDK_LIMIT_MS, identified),
+      heldSdk: (program, args, identified, env) => held([program, ...args], SDK_LIMIT_MS, identified, env),
       async launch(request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome> {
         const log = openSync(request.log, "a", 0o600);
         try {

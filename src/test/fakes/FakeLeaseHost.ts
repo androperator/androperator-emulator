@@ -70,6 +70,9 @@ export class FakeLeaseHost implements LeaseHost {
   sdkGroupSurvivors = 0;
   /** The SDK command's helper dies without an exit report. */
   sdkNoExitReport = false;
+  /** Environments the last emulator launch and SDK command received. */
+  lastLaunchEnv: Record<string, string> | undefined;
+  lastSdkEnv: Record<string, string> | undefined;
   /** Guest shell commands fail with this Node system error code (the ADB server went away). */
   shellSystemError: string | null = null;
   /** Times the AVD list was read outside a lock section. */
@@ -161,7 +164,8 @@ export class FakeLeaseHost implements LeaseHost {
         const result = await this.shell(serial, command);
         return { ok: result.exitCode === 0, stdout: result.stdout, exitCode: result.exitCode };
       },
-      heldSdk: async (_program, _args, identified) => {
+      heldSdk: async (_program: string, _args: string[], identified: (helper: ProcessIdentity, child: ProcessIdentity, pgid: number) => void, env?: Record<string, string>) => {
+        this.lastSdkEnv = env;
         if (this.sdkHelperFails) fail("LEASE_HELPER_UNAVAILABLE", "lease-helper hold did not report its identity");
         identified({ pid: 77, startSec: 1, startUsec: 1 }, { pid: 78, startSec: 1, startUsec: 2 }, 77);
         if (this.heldTimesOut) return { ok: false, stdout: "", exitCode: -1, timedOut: true } as HeldResult;
@@ -171,6 +175,7 @@ export class FakeLeaseHost implements LeaseHost {
       launch: async (request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome> => {
         const script = this.nextLaunch;
         this.nextLaunch = {};
+        this.lastLaunchEnv = request.env;
         if (this.launchHelperFails) fail("LEASE_HELPER_UNAVAILABLE", "lease-helper launch failed");
         const launcher = this.spawnProcess(`${request.program} ${request.args.join(" ")}`, request.program);
         this.launches.push({ request, pid: launcher.pid });
