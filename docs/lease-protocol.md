@@ -222,8 +222,13 @@ behind (a descendant of an exited command, or one that ignored SIGTERM) keeps th
 inherited lock. It then lists the group's members (`proc_listpgrppids`) and sends
 SIGKILL again every 10 ms, for up to 5 s, until only the child's zombie remains (a
 process forked while the first signal was delivered could otherwise miss it); only
-then does it reap the child. If members still remain after 5 s, it reaps the child
-anyway and adds `groupSurvivors` (their count) to its exit report. Until it is reaped, the child keeps
+then does it reap the child. If members still remain after 5 s, it adds
+`groupSurvivors` (their count) to its exit report; if the child itself is among them
+(SIGKILL delivery waits on an uninterruptible kernel wait), the helper does not wait
+for it: it exits without reaping it, reports `{ok: true, role: "exit", timedOut,
+groupSurvivors}` with no `code` or `signal`, and sends no further signals, so a later
+reuse of the PID or group ID cannot be misdirected. The child's own identity then
+keeps an SDK record until the child really exits (R4). Until it is reaped, the child keeps
 its PID and group ID from being reused, so every signal reaches only this group. The
 helper then reports `{ok: true, role: "exit", code}` or `{ok: true, role: "exit",
 signal}`, or for a command that reached its limit `{ok: true, role: "exit",
