@@ -99,11 +99,15 @@ export function startHandoff(
   command: "launch" | "hold",
   lockFd: number,
   program: string[],
-  options: { env?: NodeJS.ProcessEnv; programStdout?: "pipe" | "ignore" } = {},
+  options: { env?: NodeJS.ProcessEnv; programStdout?: "pipe" | "ignore"; timeoutMs?: number; ignoreSigchld?: boolean } = {},
 ): Handoff {
+  const limit = command === "hold" ? ["--timeout-ms", String(options.timeoutMs ?? 60_000)] : [];
+  const args = [command, "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", ...limit, "--", ...program];
+  // A caller that ignores SIGCHLD passes that disposition on through exec.
+  const [file, argv] = options.ignoreSigchld ? ["/bin/sh", ["-c", 'trap "" CHLD; exec "$0" "$@"', helper, ...args]] : [helper, args];
   const child = spawn(
-    helper,
-    [command, "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", "--", ...program],
+    file,
+    argv,
     { stdio: ["ignore", options.programStdout ?? "pipe", "inherit", lockFd, "pipe", "pipe", "pipe"], env: options.env ?? process.env },
   );
   const permit = (child.stdio as unknown[])[5] as Writable;

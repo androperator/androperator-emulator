@@ -8,11 +8,13 @@
  *   lease-helper version
  *   lease-helper lock   --fd N --timeout-ms T
  *   lease-helper launch --lock-fd N --report-fd R --permit-fd P --exec-error-fd E -- /abs/program [args...]
- *   lease-helper hold   --lock-fd N --report-fd R --permit-fd P --exec-error-fd E -- /abs/program [args...]
+ *   lease-helper hold   --lock-fd N --report-fd R --permit-fd P --exec-error-fd E --timeout-ms T -- /abs/program [args...]
+ *   lease-helper procinfo PID [PID...]
  *
  * Exit codes: 0 success, 1 lock timeout, 2 usage or setup error, 3 permission refused
- * (parent closed the permit pipe without granting), 127 exec failed. `hold` otherwise
- * exits with the program's status, or 128 + signal.
+ * (parent closed the permit pipe without granting), 4 held command timed out (its group
+ * was terminated), 127 exec failed. `hold` otherwise exits with the program's status, or
+ * 128 + signal.
  *
  * macOS on Apple silicon only; see docs in the package README.
  */
@@ -25,15 +27,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/proc.h>
 #include <sys/proc_info.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-#define PROTOCOL_VERSION 1
+#define PROTOCOL_VERSION 2
 #define EXIT_TIMEOUT 1
 #define EXIT_USAGE 2
 #define EXIT_REFUSED 3
+#define EXIT_HOLD_TIMEOUT 4
 #define EXIT_EXEC_FAILED 127
 
 #ifdef LEASE_HELPER_TEST_HOOKS
@@ -154,6 +158,65 @@ static int report_identity(int fd, const char *role) {
     return 0;
 }
 
+/* Append text to out as the inside of a JSON string. Returns -1 if it does not fit. */
+static int json_escape(char *out, size_t size, const char *text) {
+    size_t used = strlen(out);
+    for (const unsigned char *c = (const unsigned char *)text; *c; c++) {
+        char piece[8];
+        if (*c == '"' || *c == '\\') snprintf(piece, sizeof piece, "\\%c", *c);
+        else if (*c < 0x20) snprintf(piece, sizeof piece, "\\u%04x", *c);
+        else { piece[0] = (char)*c; piece[1] = 0; }
+        size_t length = strlen(piece);
+        if (used + length + 1 > size) return -1;
+        memcpy(out + used, piece, length + 1);
+        used += length;
+    }
+    return 0;
+}
+
+/* One line per PID: its kernel identity (start time to the microsecond, parent,
+ * process group, executable path); inspectable:false for a live process of another
+ * account; alive:false when no such process exists.
+ * Node cannot read the start time or the real executable of another process. */
+static int command_procinfo(int argc, char **argv) {
+    if (argc < 1) return usage("procinfo needs at least one PID");
+    for (int i = 0; i < argc; i++) {
+        long pid = parse_number(argv[i]);
+        if (pid <= 0) return usage("procinfo PIDs must be positive integers");
+    }
+    for (int i = 0; i < argc; i++) {
+        pid_t pid = (pid_t)parse_number(argv[i]);
+        struct proc_bsdinfo info;
+        char json[PROC_PIDPATHINFO_MAXSIZE * 6 + 256];
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof info) != (int)sizeof info) {
+            /* No identity: either no such process, or one this account cannot inspect
+             * (another user's), which is alive but never one of ours. */
+            int alive = kill(pid, 0) == 0 || errno == EPERM;
+            snprintf(json, sizeof json, alive ? "{\"pid\":%d,\"alive\":true,\"inspectable\":false}"
+                                              : "{\"pid\":%d,\"alive\":false}", (int)pid);
+        } else {
+            char path[PROC_PIDPATHINFO_MAXSIZE] = "";
+            int has_path = proc_pidpath(pid, path, sizeof path) > 0;
+            snprintf(json, sizeof json,
+                     "{\"pid\":%d,\"alive\":true,\"inspectable\":true,\"ppid\":%u,\"pgid\":%u,\"startSec\":%llu,\"startUsec\":%llu,\"path\":",
+                     (int)pid, info.pbi_ppid, info.pbi_pgid,
+                     (unsigned long long)info.pbi_start_tvsec, (unsigned long long)info.pbi_start_tvusec);
+            if (has_path) {
+                strcat(json, "\"");
+                if (json_escape(json, sizeof json - 3, path) != 0) return setup_error(STDOUT_FILENO, "procinfo-path", ENAMETOOLONG);
+                strcat(json, "\"}");
+            } else {
+                strcat(json, "null}");
+            }
+        }
+        size_t length = strlen(json);
+        json[length] = '\n';
+        json[length + 1] = 0;
+        if (write_all(STDOUT_FILENO, json) != 0) return EXIT_USAGE;
+    }
+    return 0;
+}
+
 /* Block until the parent grants (one byte) or closes the pipe (refusal). */
 static int await_permission(int fd) {
     char byte;
@@ -206,12 +269,12 @@ static int command_lock(int argc, char **argv) {
 }
 
 struct handoff {
-    long lock_fd, report_fd, permit_fd, exec_error_fd;
+    long lock_fd, report_fd, permit_fd, exec_error_fd, timeout_ms;
     char **program;
 };
 
 static int parse_handoff(int argc, char **argv, struct handoff *h) {
-    h->lock_fd = h->report_fd = h->permit_fd = h->exec_error_fd = -1;
+    h->lock_fd = h->report_fd = h->permit_fd = h->exec_error_fd = h->timeout_ms = -1;
     h->program = NULL;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) { h->program = &argv[i + 1]; break; }
@@ -219,7 +282,8 @@ static int parse_handoff(int argc, char **argv, struct handoff *h) {
         long *slot = strcmp(argv[i], "--lock-fd") == 0 ? &h->lock_fd
                    : strcmp(argv[i], "--report-fd") == 0 ? &h->report_fd
                    : strcmp(argv[i], "--permit-fd") == 0 ? &h->permit_fd
-                   : strcmp(argv[i], "--exec-error-fd") == 0 ? &h->exec_error_fd : NULL;
+                   : strcmp(argv[i], "--exec-error-fd") == 0 ? &h->exec_error_fd
+                   : strcmp(argv[i], "--timeout-ms") == 0 ? &h->timeout_ms : NULL;
         if (slot == NULL) return -1;
         *slot = parse_number(argv[++i]);
     }
@@ -238,7 +302,7 @@ static int parse_handoff(int argc, char **argv, struct handoff *h) {
  * succeeds and never after; the program runs in a new process group led by this PID. */
 static int command_launch(int argc, char **argv) {
     struct handoff h;
-    if (parse_handoff(argc, argv, &h) != 0) return usage("launch " HANDOFF_USAGE);
+    if (parse_handoff(argc, argv, &h) != 0 || h.timeout_ms != -1) return usage("launch " HANDOFF_USAGE);
     int report = (int)h.report_fd, permit = (int)h.permit_fd, exec_error = (int)h.exec_error_fd;
     /* A session leader already leads its own group, and setpgid would fail with EPERM. */
     if (getpgrp() != getpid() && setpgid(0, 0) != 0) return setup_error(report, "setpgid", errno);
@@ -252,18 +316,116 @@ static int command_launch(int argc, char **argv) {
     return EXIT_EXEC_FAILED;
 }
 
+/* Waits up to `ms` for the child to exit, without reaping it: as a zombie it keeps its
+ * PID and process group from being reused. 1 exited, 0 still running, -1 error. */
+static int wait_for(pid_t child, long ms) {
+    struct timespec now, deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += ms / 1000;
+    deadline.tv_nsec += (ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    for (;;) {
+        siginfo_t info;
+        memset(&info, 0, sizeof info);
+        if (waitid(P_PID, (id_t)child, &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
+            /* macOS can report a stopped or continued child here despite WEXITED alone. */
+            if (info.si_pid == child && (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED)) return 1;
+        } else if (errno != EINTR) {
+            return -1;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) return 0;
+        struct timespec pause = {0, 10 * 1000000L};
+        nanosleep(&pause, NULL);
+    }
+}
+
+/* Whether the unreaped child has exited (it is a zombie still holding its PID). */
+static int child_exited(pid_t child) {
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    return waitid(P_PID, (id_t)child, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == child;
+}
+
+/* Counts live members of the child's group, or -1 if the list cannot be read. Zombies
+ * hold no descriptors and are not counted: the child once it has exited, and any other
+ * member that proc_pidinfo can no longer describe (it fails with ESRCH for zombies)
+ * though kill(pid, 0) still finds it. */
+static int live_members(pid_t child) {
+    pid_t pids[256];
+    /* proc_listpids returns bytes. The unreaped child keeps the group non-empty, so 0
+     * means the list could not be read. */
+    int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)child, pids, (int)sizeof pids);
+    if (bytes <= 0) return -1;
+    int count = 0;
+    for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
+        pid_t pid = pids[i];
+        if (pid == 0) continue;
+        if (pid == child) {
+            if (!child_exited(child)) count++;
+            continue;
+        }
+        struct proc_bsdinfo info;
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof info) == (int)sizeof info) {
+            if (info.pbi_status != SZOMB) count++;
+        } else if (kill(pid, 0) != 0) {
+            /* ESRCH: gone. EPERM: alive but not ours to describe (a setuid descendant). */
+            if (errno == EPERM) count++;
+        }
+        /* else: ours, present, but not describable, which is how a zombie looks */
+    }
+    return count;
+}
+
+/* Sends SIGKILL to the group until no live member remains (the child only as a zombie), for
+ * up to 5 s; a process forked while an earlier signal was delivered could miss it.
+ * Returns the number of members still alive at the end. */
+static int clear_group(pid_t child) {
+    int spare = 0;
+#ifdef LEASE_HELPER_TEST_HOOKS
+    /* Test builds can skip the kills, standing in for members that survive SIGKILL. */
+    spare = getenv("LEASE_HELPER_SPARE_GROUP") != NULL;
+#endif
+    for (int i = 0; i < 500; i++) {
+        if (!spare) killpg(child, SIGKILL);
+        int left = live_members(child);
+        if (left == 0) return 0;
+        struct timespec pause = {0, 10 * 1000000L};
+        nanosleep(&pause, NULL);
+        /* An unreadable list counts as one survivor, so the caller keeps its record. */
+        if (i == 499) return left < 0 ? 1 : left;
+    }
+    return 0;
+}
+
 /* hold: run the program as a child in its own process group. The child and all its
  * descendants inherit the lock (deliberately not close-on-exec), so the fleet lock stays
- * held while any of them lives, even after this helper and Node exit. */
+ * held while any of them lives, even after this helper and Node exit. The helper leaves
+ * Node's session and ignores terminal and termination signals, so it outlives Node to
+ * enforce the time limit: past --timeout-ms it sends SIGTERM to the child's group, then
+ * SIGKILL after 5 s. When the child exits, any member left in its group gets SIGKILL.
+ * The child is unreaped until then, so its PID and group are not reused. */
 static int command_hold(int argc, char **argv) {
     struct handoff h;
-    if (parse_handoff(argc, argv, &h) != 0) return usage("hold " HANDOFF_USAGE);
+    if (parse_handoff(argc, argv, &h) != 0 || h.timeout_ms <= 0) return usage("hold " HANDOFF_USAGE " --timeout-ms T (positive)");
     int lock = (int)h.lock_fd, report = (int)h.report_fd, permit = (int)h.permit_fd, exec_error = (int)h.exec_error_fd;
     if (close_others_on_exec(lock) != 0 || set_cloexec(lock, 0) != 0) return setup_error(report, "cloexec", errno);
+    /* A session leader already leads its own session, and setsid would fail with EPERM. */
+    if (getsid(0) != getpid() && setsid() < 0) return setup_error(report, "setsid", errno);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    /* An inherited ignored SIGCHLD could let the kernel reap the child early, freeing its
+     * PID and group ID while the helper may still signal them. */
+    signal(SIGCHLD, SIG_DFL);
     if (report_identity(report, "helper") != 0) return setup_error(report, "identity", errno);
     pid_t child = fork();
     if (child < 0) return setup_error(report, "fork", errno);
     if (child == 0) {
+        /* The program gets default dispositions back. */
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
         if (setpgid(0, 0) != 0) { setup_error(report, "setpgid", errno); _exit(EXIT_USAGE); }
         if (report_identity(report, "child") != 0) { setup_error(report, "identity", errno); _exit(EXIT_USAGE); }
         close(report);
@@ -277,16 +439,50 @@ static int command_hold(int argc, char **argv) {
     close(permit);
     pause_point("hold-waiting");
     int status;
+    char json[128];
+    /* The child stays unreaped until its group has been cleared, so its PID and group ID
+     * name only this group whenever the helper signals it. */
+    int r = wait_for(child, h.timeout_ms);
+    int timed_out = r == 0;
+    if (timed_out) {
+        killpg(child, SIGTERM);
+        r = wait_for(child, 5000);
+    }
+    if (r < 0) {
+        /* waitid failed, but the child has not been reaped (SIGCHLD is default and this
+         * helper reaps nothing else), so its group ID is still ours: end the group rather
+         * than leave it holding the lock with no limit. */
+        int saved = errno;
+        clear_group(child);
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+        return setup_error(report, "waitid", saved);
+    }
+    /* Members left behind (a descendant of an exited child, or one that ignored SIGTERM)
+     * would keep the inherited lock: end them before reaping. */
+    int survivors = clear_group(child);
+    char extra[48] = "";
+    if (survivors > 0) snprintf(extra, sizeof extra, ",\"groupSurvivors\":%d", survivors);
+    if (survivors > 0 && !child_exited(child)) {
+        /* The child itself survived SIGKILL (an uninterruptible kernel wait): do not block
+         * on it. Exit without reaping it and send no further signals. */
+        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"timedOut\":%s%s}", timed_out ? "true" : "false", extra);
+        emit(report, json);
+        return EXIT_HOLD_TIMEOUT;
+    }
     while (waitpid(child, &status, 0) < 0) {
         if (errno != EINTR) return setup_error(report, "waitpid", errno);
     }
-    char json[128];
+    if (timed_out) {
+        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"timedOut\":true,\"signal\":%d%s}", WIFSIGNALED(status) ? WTERMSIG(status) : 0, extra);
+        emit(report, json);
+        return EXIT_HOLD_TIMEOUT;
+    }
     if (WIFSIGNALED(status)) {
-        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"signal\":%d}", WTERMSIG(status));
+        snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"signal\":%d%s}", WTERMSIG(status), extra);
         emit(report, json);
         return 128 + WTERMSIG(status);
     }
-    snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"code\":%d}", WEXITSTATUS(status));
+    snprintf(json, sizeof json, "{\"ok\":true,\"role\":\"exit\",\"code\":%d%s}", WEXITSTATUS(status), extra);
     emit(report, json);
     return WEXITSTATUS(status);
 }
@@ -294,7 +490,7 @@ static int command_hold(int argc, char **argv) {
 int main(int argc, char **argv) {
     /* A closed report pipe must fail a write, not kill the helper mid-handoff. */
     signal(SIGPIPE, SIG_IGN);
-    if (argc < 2) return usage("commands: version, lock, launch, hold");
+    if (argc < 2) return usage("commands: version, lock, launch, hold, procinfo");
     if (strcmp(argv[1], "version") == 0 && argc == 2) {
         char json[96];
         snprintf(json, sizeof json, "{\"ok\":true,\"protocol\":%d}", PROTOCOL_VERSION);
@@ -304,5 +500,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "lock") == 0) return command_lock(argc - 2, argv + 2);
     if (strcmp(argv[1], "launch") == 0) return command_launch(argc - 2, argv + 2);
     if (strcmp(argv[1], "hold") == 0) return command_hold(argc - 2, argv + 2);
-    return usage("commands: version, lock, launch, hold");
+    if (strcmp(argv[1], "procinfo") == 0) return command_procinfo(argc - 2, argv + 2);
+    return usage("commands: version, lock, launch, hold, procinfo");
 }
