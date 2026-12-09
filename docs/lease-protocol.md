@@ -210,13 +210,21 @@ group while the fleet lock stays held (helper protocol 2 adds `--timeout-ms`, wh
 `hold` requires). Before it reports its identity, the helper starts a new session
 (`setsid`) and ignores SIGHUP, SIGINT and SIGTERM, so a signal sent to Node's process
 group or terminal (Ctrl-C, a closed terminal, a harness stopping Node) does not end
-the helper and with it the time limit. If the child has not exited after `T` ms (counted from the fork),
-the helper sends SIGTERM to the child's process group, waits up to 5 s, then sends
-SIGKILL to the group, reaps the child, reports `{ok: true, role: "exit",
-timedOut: true, signal}` and exits 4. The helper has not reaped the child before
-signaling, so the PID and the group cannot have been reused. Limits: 45 s for the
-held device client (a backstop; the client limits itself first) and 120 s for SDK
-commands.
+the helper and with it the time limit. The child restores the default handling of
+those signals (and of SIGPIPE) before it runs the command.
+
+The helper waits for the child to exit without reaping it. If the child has not
+exited after `T` ms (counted from the fork), the helper sends SIGTERM to the child's
+process group and waits up to 5 s for it to exit. Then, whether the child exited on
+its own or after SIGTERM, the helper sends SIGKILL to the group, so no member left
+behind (a descendant of an exited command, or one that ignored SIGTERM) keeps the
+inherited lock, and only then reaps the child. Until it is reaped, the child keeps
+its PID and group ID from being reused, so every signal reaches only this group. The
+helper then reports `{ok: true, role: "exit", code}` or `{ok: true, role: "exit",
+signal}`, or for a command that reached its limit `{ok: true, role: "exit",
+timedOut: true, signal}` and exit status 4. So when `hold` exits, its process group
+is empty. Limits: 45 s for the held device client (a backstop; the client limits
+itself first) and 120 s for SDK commands.
 
 ### Held device commands
 

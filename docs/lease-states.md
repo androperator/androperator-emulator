@@ -586,7 +586,7 @@ Only these `avdmanager` operations write `sdk` records.
 | `lease` | refuse `LEASE_HELD`; leased delete, replace and wipe-and-start are refused in the first release |
 | other record (left by reconcile, except a removable `idle`) | refuse `LEASE_RESERVED` |
 | any, running | refuse `EMULATOR_ALREADY_RUNNING` |
-| none or `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command with a 120 s limit (the record stores helper and child identities and process group before permission), wait for exit, reconcile files, and remove the record if they are consistent; if not, keep it for `lease recover` to report. A command that reached its limit (the helper terminated its group) fails `LEASE_COMMAND_TIMEOUT` after the same file check. If Node dies, the record stays until R4 or `lease recover` proves the writer gone. |
+| none or `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command with a 120 s limit (the record stores helper and child identities and process group before permission), wait for `hold` to exit (its process group is then empty, so the writer is gone by R4's condition), reconcile files, and remove the record if they are consistent; if not, keep it for `lease recover` to report. A command that reached its limit (the helper terminated its group) fails `LEASE_COMMAND_TIMEOUT` after the same file check. If Node dies, the record stays until R4 or `lease recover` proves the writer gone. |
 
 `create` also checks the new name: an existing record or AVD with that name, or a
 directory another AVD uses, refuses.
