@@ -60,6 +60,10 @@ export class FakeLeaseHost implements LeaseHost {
   sdkHelperFails = false;
   /** Held shell and SDK commands reach their time limit. */
   heldTimesOut = false;
+  /** `lease-helper procinfo` fails (a plain error, as a failed child process gives). */
+  procinfoFails = false;
+  /** The launch helper fails before reporting the launcher's identity. */
+  launchHelperFails = false;
   psFails = false;
   /** After a console kill, the emulator lingers offline with a dead console for this long. */
   killLingerMs = 0;
@@ -156,6 +160,7 @@ export class FakeLeaseHost implements LeaseHost {
       launch: async (request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome> => {
         const script = this.nextLaunch;
         this.nextLaunch = {};
+        if (this.launchHelperFails) fail("LEASE_HELPER_UNAVAILABLE", "lease-helper launch failed");
         const launcher = this.spawnProcess(`${request.program} ${request.args.join(" ")}`, request.program);
         this.launches.push({ request, pid: launcher.pid });
         progress.identified({ pid: launcher.pid, pgid: launcher.pgid, startSec: launcher.startSec, startUsec: launcher.startUsec });
@@ -192,7 +197,7 @@ export class FakeLeaseHost implements LeaseHost {
 
   async shell(serial: string, command: string): Promise<ShellResult> {
     const emulator = this.emulator(serial);
-    if (!emulator?.listed || !emulator.guestOk) throw new Error("device offline");
+    if (!emulator?.listed || !emulator.guestOk || emulator.offline) throw new Error("device offline");
     const ok = (stdout = ""): ShellResult => ({ stdout, stderr: "", exitCode: 0 });
     if (command === "cat /proc/sys/kernel/random/boot_id") return ok(`${emulator.bootId}\n`);
     if (command === "getprop sys.boot_completed") return ok(emulator.booted ? "1\n" : "\n");
@@ -216,6 +221,7 @@ export class FakeLeaseHost implements LeaseHost {
   }
 
   async procinfo(pids: number[]): Promise<Map<number, ProcInfo | "uninspectable" | null>> {
+    if (this.procinfoFails) throw new Error("lease-helper procinfo exited 2");
     const map = new Map<number, ProcInfo | "uninspectable" | null>();
     for (const pid of pids) {
       const p = this.processes.find((candidate) => candidate.pid === pid);

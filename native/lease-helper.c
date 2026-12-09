@@ -356,6 +356,9 @@ static int command_hold(int argc, char **argv) {
     signal(SIGHUP, SIG_IGN);
     signal(SIGINT, SIG_IGN);
     signal(SIGTERM, SIG_IGN);
+    /* An inherited ignored SIGCHLD could let the kernel reap the child early, freeing its
+     * PID and group ID while the helper may still signal them. */
+    signal(SIGCHLD, SIG_DFL);
     if (report_identity(report, "helper") != 0) return setup_error(report, "identity", errno);
     pid_t child = fork();
     if (child < 0) return setup_error(report, "fork", errno);
@@ -381,11 +384,19 @@ static int command_hold(int argc, char **argv) {
     /* The child stays unreaped until its group has been cleared, so its PID and group ID
      * name only this group whenever the helper signals it. */
     int r = wait_for(child, h.timeout_ms);
-    if (r < 0) return setup_error(report, "waitid", errno);
     int timed_out = r == 0;
     if (timed_out) {
         killpg(child, SIGTERM);
-        if (wait_for(child, 5000) < 0) return setup_error(report, "waitid", errno);
+        r = wait_for(child, 5000);
+    }
+    if (r < 0) {
+        /* waitid failed, but the child has not been reaped (SIGCHLD is default and this
+         * helper reaps nothing else), so its group ID is still ours: end the group rather
+         * than leave it holding the lock with no limit. */
+        int saved = errno;
+        killpg(child, SIGKILL);
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+        return setup_error(report, "waitid", saved);
     }
     /* Members left behind (a descendant of an exited child, or one that ignored SIGTERM)
      * would keep the inherited lock: end them before reaping. */

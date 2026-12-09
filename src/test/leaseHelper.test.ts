@@ -532,6 +532,20 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       assert.equal((await hold.exit).code, 143);
     });
 
+    test("an inherited ignored SIGCHLD does not let a leftover descendant keep the lock", async () => {
+      const fd = openLock();
+      await acquire(fd);
+      const hold = startHandoff(releaseHelper, "hold", fd, ["/bin/sh", "-c", "/bin/sleep 30 & exit 0"], { ignoreSigchld: true });
+      closeSync(fd);
+      await hold.report.next();
+      const child = identity(await hold.report.next());
+      hold.grant();
+      assert.deepEqual(await hold.report.next(), { ok: true, role: "exit", code: 0 });
+      await hold.exit;
+      await waitFor(() => groupMembers(child.pgid).length === 0, "the group to empty");
+      assert.equal(await lockFree(), true);
+    });
+
     test("refusal and exec failure never run the program", async () => {
       const ran = marker("hold-refused");
       for (const [program, refuse, code] of [

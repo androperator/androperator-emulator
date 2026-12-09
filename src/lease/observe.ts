@@ -36,7 +36,14 @@ export class Observation {
   }
 
   async hostBoot(): Promise<string> {
-    this.boot ??= await this.host.hostBoot();
+    if (this.boot === null) {
+      try {
+        this.boot = await this.host.hostBoot();
+      } catch (error) {
+        if (isFailure(error)) throw error;
+        cannotTell(`Could not read the host boot: ${(error as Error).message}`);
+      }
+    }
     return this.boot;
   }
 
@@ -77,7 +84,13 @@ export class Observation {
 
   async info(pid: number): Promise<ProcInfo | "uninspectable" | null> {
     if (!this.infos.has(pid)) {
-      const result = await this.host.procinfo([pid]);
+      let result;
+      try {
+        result = await this.host.procinfo([pid]);
+      } catch (error) {
+        if (isFailure(error)) throw error;
+        return cannotTell(`lease-helper procinfo failed: ${(error as Error).message}`, { pid });
+      }
       this.infos.set(pid, result.get(pid) ?? null);
     }
     return this.infos.get(pid)!;
@@ -108,9 +121,13 @@ export class Observation {
     return new Set([...this.aliases(path), ...records.filter((r) => r.path === path).map((r) => r.avd)]);
   }
 
-  /** Emulators ADB lists for this directory in the `device` state. */
+  /**
+   * Emulators ADB lists for this directory, identified through their console. An
+   * `offline` emulator (adbd hung or not up) still counts: guest reads on it fail as
+   * "cannot tell", but process matches and console commands still work.
+   */
   async listedFor(path: string): Promise<Listed[]> {
-    return (await this.adb()).filter((entry) => entry.path === path && entry.state === "device");
+    return (await this.adb()).filter((entry) => entry.path === path);
   }
 
   async isRunning(path: string, records: LeaseFileRecord[]): Promise<boolean> {

@@ -58,7 +58,6 @@ const collect = (stream: Readable): Promise<string> => new Promise((resolve) => 
 /** Helper-enforced limits (docs/lease-protocol.md, "Held commands"). */
 const HELD_CLIENT_LIMIT_MS = 45_000;
 const SDK_LIMIT_MS = 120_000;
-const HOLD_TIMED_OUT = 4;
 
 export interface NodeHostOptions {
   helper: string;
@@ -147,17 +146,18 @@ export class NodeHost implements LeaseHost {
         throw error;
       }
       h.grant();
-      const [stdout, execError] = await Promise.all([h.stdout, h.execError]);
+      const [stdout, execError, exit] = await Promise.all([h.stdout, h.execError, h.report.next()]);
       await new Promise((resolve) => h.child.exitCode !== null ? resolve(null) : h.child.on("exit", resolve));
       if (execError.trim()) return { ok: false, stdout: "", exitCode: 127 };
-      // Exit status 4: the helper terminated the command's group at its time limit.
-      if (h.child.exitCode === HOLD_TIMED_OUT) return { ok: false, stdout, exitCode: -1, timedOut: true };
+      // The helper's exit report says whether it terminated the command at its time
+      // limit; the program's own exit status (which may be any number) does not.
+      if (exit?.timedOut === true) return { ok: false, stdout, exitCode: -1, timedOut: true };
       const line = stdout.trim().split("\n").pop() ?? "";
       try {
         const parsed = JSON.parse(line) as HeldResult;
         return { ok: parsed.ok === true, stdout: String(parsed.stdout ?? ""), exitCode: Number(parsed.exitCode ?? -1), timedOut: parsed.timedOut === true };
       } catch {
-        return { ok: h.child.exitCode === 0, stdout, exitCode: h.child.exitCode ?? -1 };
+        return { ok: h.child.exitCode === 0, stdout, exitCode: h.child.exitCode ?? -1, timedOut: false };
       }
     };
     return {
