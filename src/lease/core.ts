@@ -52,6 +52,11 @@ export class Section {
     return this.fleet.records.find((stored) => stored.record.id === id);
   }
 
+  /** The record with this id; reconcile may have removed it, which is LEASE_NOT_FOUND. */
+  require(id: string): StoredRecord {
+    return this.find(id) ?? fail("LEASE_NOT_FOUND", `No record ${id}`, { lease: id });
+  }
+
   write(record: LeaseFileRecord): void {
     record.updatedAt = iso(this.host.now());
     this.store.write(record);

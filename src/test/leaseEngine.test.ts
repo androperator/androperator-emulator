@@ -761,13 +761,14 @@ describe("engine review round 1", () => {
     assert.equal(records().length, 0);
   });
 
-  test("a failing procinfo is an ADB query failure: recover keeps the record and continues", async () => {
+  test("a failing procinfo is an ADB query failure: recover reports the record kept", async () => {
     host.addAvd("Pixel");
     host.nextLaunch = { registerAfterMs: null };
     await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
     host.procinfoFails = true;
     const error = await rejects(engine.recover({ avd: "Pixel" }), "ADB_QUERY_FAILED");
-    void error;
+    const reported = (error.details as { records?: { id: string; action: string; code?: string }[] }).records ?? [];
+    assert.deepEqual(reported.map((r) => [r.id, r.action, r.code]), [[record("Pixel").id, "kept", "ADB_QUERY_FAILED"]]);
     assert.equal(records().length, 1);
   });
 
@@ -872,5 +873,38 @@ describe("engine review round 1", () => {
     host.sdkGroupSurvivors = 1;
     await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]);
     assert.equal(record("Pixel").kind, "sdk");
+  });
+
+  test("a Node system error from the guest shell is an ADB query failure, never a raw code", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    host.shellSystemError = "ECONNREFUSED";
+    for (const call of [() => engine.check({ lease: lease.lease }), () => engine.release({ lease: lease.lease })]) {
+      const error = await call().then(() => null, (e: { code: string }) => e);
+      assert.ok(error && ["ADB_QUERY_FAILED", "LEASE_BOOT_UNCONFIRMED"].includes(error.code), JSON.stringify(error));
+    }
+  });
+
+  test("the AVD list that justifies a mutation is read inside the lock section", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    await engine.release({ lease: lease.lease, stop: true });
+    await engine.status();
+    assert.equal(host.avdReadsUnlocked, 0);
+  });
+
+  test("releasing or restarting a lease that reconcile removed reports LEASE_NOT_FOUND", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("PixelAlias", { path: "/avds/Pixel.avd" });
+    const old = await acquire({ avd: "Pixel" });
+    const stale = { ...record("Pixel"), state: "failed" } as Record<string, unknown>;
+    // A successor under the alias names the old lease in `replaces` but was interrupted
+    // before removing it; reconcile (R0) removes the old record.
+    const successor = { ...structuredClone(stale), id: "0badf00d", avd: "PixelAlias", state: "booting", replaces: old.lease, launch: null, session: null, expected: stale.session } as Record<string, unknown>;
+    for (const call of [() => engine.release({ lease: old.lease }), () => engine.restart({ lease: old.lease })]) {
+      writeFileSync(join(root, "leases", "PixelAlias.json"), JSON.stringify(successor));
+      writeFileSync(join(root, "leases", "Pixel.json"), JSON.stringify(stale));
+      await rejects(call(), "LEASE_NOT_FOUND");
+    }
   });
 });

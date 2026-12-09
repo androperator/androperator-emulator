@@ -35,8 +35,10 @@ export const LEASE_ERROR_CODES = [
 ] as const;
 
 export type LeaseErrorCode = (typeof LEASE_ERROR_CODES)[number];
-export type ErrorCode = LeaseErrorCode | "EMULATOR_BOOT_TIMEOUT" | "EMULATOR_START_FAILED" | "EMULATOR_ALREADY_RUNNING"
-  | "EMULATOR_NOT_RUNNING" | "ADB_QUERY_FAILED" | "INVALID_ARGUMENT";
+const PACKAGE_ERROR_CODES = ["EMULATOR_BOOT_TIMEOUT", "EMULATOR_START_FAILED", "EMULATOR_ALREADY_RUNNING",
+  "EMULATOR_NOT_RUNNING", "ADB_QUERY_FAILED", "INVALID_ARGUMENT"] as const;
+export type ErrorCode = LeaseErrorCode | (typeof PACKAGE_ERROR_CODES)[number];
+const ERROR_CODES: ReadonlySet<string> = new Set([...LEASE_ERROR_CODES, ...PACKAGE_ERROR_CODES]);
 
 export interface LeaseFailure {
   code: ErrorCode;
@@ -49,6 +51,7 @@ export function fail(code: ErrorCode, message: string, details?: Record<string, 
 }
 
 export function isFailure(error: unknown, code?: ErrorCode): error is LeaseFailure {
-  return typeof error === "object" && error !== null && typeof (error as LeaseFailure).code === "string"
+  // Only this package's codes: a Node system error (ECONNREFUSED, ENOENT) is not a lease failure.
+  return typeof error === "object" && error !== null && ERROR_CODES.has((error as LeaseFailure).code)
     && typeof (error as LeaseFailure).message === "string" && (code === undefined || (error as LeaseFailure).code === code);
 }

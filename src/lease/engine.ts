@@ -84,9 +84,10 @@ export class LeaseEngine {
 
   /** One lock section. `exempt` operations run during maintenance. */
   async section<T>(body: (s: Section, avds: AvdInfo[]) => Promise<T>, options: { exempt?: boolean } = {}): Promise<T> {
-    const avds = await this.host.avds();
-    const aliases = (path: string) => avds.filter((avd) => avd.path === path).map((avd) => avd.name);
     return this.host.withLock(async (lock) => {
+      // The AVD list justifies the section's decisions, so it is read under the lock.
+      const avds = await this.host.avds();
+      const aliases = (path: string) => avds.filter((avd) => avd.path === path).map((avd) => avd.name);
       const s = new Section(this.host, this.deps.store, lock, aliases, this.deps.containment);
       if (!options.exempt && this.deps.store.maintenance()) fail("LEASE_MAINTENANCE", "Lease maintenance is on");
       return body(s, avds);
@@ -146,7 +147,7 @@ export class LeaseEngine {
       if (record.endpoint !== this.host.endpoint.key) return { kind: "blocked", failure: failure("LEASE_ENDPOINT_MISMATCH", `${avd.name}'s stale lease uses another ADB server`, { recorded: record.endpoint }) };
       if (record.state === "stopping") {
         if (!(await s.finishStopping(stored))) return { kind: "blocked", failure: failure("LEASE_NOT_GONE", `${avd.name}'s stopping emulator is not confirmed gone`, { recover: true }) };
-        s.remove(s.find(record.id)!);
+        s.remove(s.require(record.id));
         return { kind: "boot" };
       }
       if (await s.see.ownLaunchAlive(record.launch) && !(await s.see.ownLaunchRegistered(record, s.records))) {
@@ -270,12 +271,12 @@ export class LeaseEngine {
   /** Steps 2–4 of Launch, for a record already written with phase intent. */
   async runLaunch(s: Section, id: string, avd: string, port: number, opts: { createdHere: boolean }): Promise<void> {
     const update = (change: (launch: Launch) => void) => {
-      const stored = s.find(id)!;
+      const stored = s.require(id);
       const record = structuredClone(stored.record) as LeaseFileRecord & { launch: Launch };
       change(record.launch);
       s.write(record);
     };
-    const launch = (s.find(id)!.record as { launch: Launch }).launch;
+    const launch = (s.require(id).record as { launch: Launch }).launch;
     const launched = s.lock.launch(
       { program: launch.launcher.path, args: ["-avd", avd, "-port", String(port), ...launch.options], env: { ANDROID_ADB_SERVER_PORT: String(this.host.endpoint.port) }, log: launch.log },
       {
@@ -299,7 +300,7 @@ export class LeaseEngine {
     }
     if (outcome.kind === "exec-failed") {
       update((l) => { l.phase = "exec-failed"; });
-      const stored = s.find(id)!;
+      const stored = s.require(id);
       if (opts.createdHere) s.remove(stored);
       else s.write(withState(stored.record, "failed", { note: "launch failed to exec" }));
       fail("EMULATOR_START_FAILED", `The emulator failed to start (errno ${outcome.errno})`, { errno: outcome.errno });
@@ -349,7 +350,7 @@ export class LeaseEngine {
 
   private async complete(claim: { id: string; launchId: string | null; adopted: boolean; reclaimed: string | null }, request: AcquireRequest): Promise<AcquireResult> {
     const timeoutMs = (request.bootTimeoutSeconds ?? 180) * 1000;
-    const record = await this.section(async (s) => s.find(claim.id)!.record as LeaseRecord, { exempt: true });
+    const record = await this.section(async (s) => s.require(claim.id).record as LeaseRecord, { exempt: true });
     if (claim.launchId !== null) {
       const booted = await this.awaitBoot(claim.id, claim.launchId, record.serial, record.path, timeoutMs, true);
       if (!booted) await this.bootTimeout(claim.id, claim.launchId, false);
@@ -371,13 +372,13 @@ export class LeaseEngine {
       const record = stored?.record as LeaseRecord | undefined;
       if (!record || record.kind !== "lease" || (record.launch?.id ?? null) !== launchId) fail("LEASE_NOT_FOUND", `Lease ${id} was replaced during the boot`, { lease: id });
       if (record.state !== "booting") {
-        if (record.state === "stopping" && (await s.finishStopping(stored!))) s.remove(s.find(id)!);
+        if (record.state === "stopping" && (await s.finishStopping(stored!))) s.remove(s.require(id));
         fail("LEASE_NOT_READY", `Lease ${id} is ${record.state}; leaving it alone`, { lease: id, state: record.state });
       }
       const expected = record.expected;
       const giveUp = async (code: "LEASE_BOOT_UNCONFIRMED" | "LEASE_MARKER_FAILED", message: string): Promise<never> => {
         if (expected) {
-          const current = s.find(id)!;
+          const current = s.require(id);
           let still = false;
           try { still = await s.see.inSession(record.serial, record.path, expected, s.records); } catch { still = false; }
           if (still) {
@@ -430,12 +431,12 @@ export class LeaseEngine {
       if (!record || record.launch?.id !== launchId) fail("LEASE_NOT_FOUND", `Lease ${id} was replaced during the boot`, { lease: id });
       const timeout = (details: Record<string, unknown> = {}) => fail("EMULATOR_BOOT_TIMEOUT", `${record.avd} did not boot in time`, { lease: id, ...details });
       if (record.state === "stopping") {
-        if (await s.finishStopping(stored!)) s.remove(s.find(id)!);
+        if (await s.finishStopping(stored!)) s.remove(s.require(id));
         return timeout();
       }
       if (record.state !== "booting") return timeout();
       const finishWithoutDevice = () => {
-        const current = s.find(id)!;
+        const current = s.require(id);
         if (restarted) s.write(withState(current.record, "failed", { session: null, note: "boot timed out" }));
         else s.remove(current);
       };
@@ -526,7 +527,7 @@ export class LeaseEngine {
       this.endpointCheck(record);
       await this.reconcile(s, record.path);
       this.conflictCheck(s, record.path);
-      stored = s.find(record.id)!;
+      stored = s.require(record.id);
       const done = (stopped: boolean) => ({ released: record.id, avd: record.avd, stopped });
       const notGone = (current: StoredRecord) => {
         const latest = s.find(current.record.id);
@@ -535,7 +536,7 @@ export class LeaseEngine {
       };
       if (record.state === "stopping") {
         if (!(await s.finishStopping(stored))) notGone(stored);
-        s.remove(s.find(record.id)!);
+        s.remove(s.require(record.id));
         return done(true);
       }
       let state: DeviceState;
@@ -544,7 +545,7 @@ export class LeaseEngine {
       if (stored.record.state === "stopping" && state !== "ours") {
         // Marked by stopClassify: finish through F.
         if (!(await s.finishStopping(stored))) notGone(stored);
-        s.remove(s.find(record.id)!);
+        s.remove(s.require(record.id));
         return done(true);
       }
       switch (state) {
@@ -557,7 +558,7 @@ export class LeaseEngine {
             return done(false);
           }
           if (!(await s.stop(stored, state))) notGone(stored);
-          s.remove(s.find(record.id)!);
+          s.remove(s.require(record.id));
           return done(true);
         case "own-unregistered":
           s.write(withState(record as LeaseFileRecord, "failed", { note: "launch never registered" }));
@@ -567,7 +568,7 @@ export class LeaseEngine {
           return done(false);
         case "absent":
           if (!(await s.gone(record))) notGone(stored);
-          s.remove(s.find(record.id)!);
+          s.remove(s.require(record.id));
           return done(false);
       }
     }, { exempt: true });
@@ -583,7 +584,7 @@ export class LeaseEngine {
       this.endpointCheck(record);
       await this.reconcile(s, record.path);
       this.conflictCheck(s, record.path);
-      stored = s.find(record.id)!;
+      stored = s.require(record.id);
       const notGone = () => fail("LEASE_NOT_GONE", `${record.avd} is not confirmed gone; the lease is kept`, { lease: record.id, recover: true });
       if (record.state === "stopping") {
         if (!(await s.finishStopping(stored))) notGone();
@@ -598,13 +599,13 @@ export class LeaseEngine {
         } else if (state === "ours" || state === "own-registered") {
           if (!(await s.stop(stored, state))) notGone();
         } else if (state === "own-unregistered") {
-          s.write(withState(s.find(record.id)!.record, "failed", { note: "launch never registered" }));
+          s.write(withState(s.require(record.id).record, "failed", { note: "launch never registered" }));
           return fail("LEASE_NOT_GONE", `${record.avd}'s launch never registered; run lease recover`, { lease: record.id, recover: true });
         } else if (state === "foreign") {
           fail("LEASE_WRONG_DEVICE", `${record.avd} now runs another emulator; leaving it alone`, { lease: record.id });
         } else if (!(await s.gone(record))) notGone();
       }
-      const current = s.find(record.id)!.record as LeaseRecord;
+      const current = s.require(record.id).record as LeaseRecord;
       const exclude = new Set([record.id]);
       let port = current.port;
       if (!(await s.portAvailable(port, exclude))) {
@@ -675,7 +676,11 @@ export class LeaseEngine {
         } catch (error) {
           if (!isFailure(error)) throw error;
           const ownLaunch = "launch" in record ? (record.launch as Launch | null) : null;
-          if (isFailure(error, "ADB_QUERY_FAILED") && !(await s.see.ownLaunchAlive(ownLaunch))) {
+          // A launch whose liveness cannot be read is kept like an unreadable device.
+          const alive = isFailure(error, "ADB_QUERY_FAILED")
+            ? await s.see.ownLaunchAlive(ownLaunch).catch((e: unknown) => { if (isFailure(e, "ADB_QUERY_FAILED")) return null; throw e; })
+            : true;
+          if (alive === null || alive === false) {
             entry.action = "kept";
             entry.code = "ADB_QUERY_FAILED";
             continue;
@@ -685,12 +690,12 @@ export class LeaseEngine {
           currentId = marked.record.id;
           try { state = await s.deviceState(marked.record as Placed); } catch (again) { if (!isFailure(again)) throw again; state = "cannot-tell"; }
         }
-        if (state === "foreign" && s.find(currentId)!.record.state !== "stopping") {
-          s.remove(s.find(currentId)!);
+        if (state === "foreign" && s.require(currentId).record.state !== "stopping") {
+          s.remove(s.require(currentId));
           entry.action = "discarded";
           continue;
         }
-        const stored = s.markStopping(s.find(currentId)!);
+        const stored = s.markStopping(s.require(currentId));
         entry.id = stored.record.id;
         entry.kind = stored.record.kind;
         const current = stored.record as Placed;
@@ -716,7 +721,7 @@ export class LeaseEngine {
         }
         if (await s.gone(current, undefined, { containment: true, leaderGone: true }).catch(() => false)) {
           if (launch && launch.hostBoot === (await s.see.hostBoot())) entry.groupMembers = await s.see.groupMembers(launch.pgid!);
-          s.remove(s.find(current.id)!);
+          s.remove(s.require(current.id));
           if (entry.action === "kept") entry.action = "removed";
         } else {
           entry.action = "kept";
@@ -788,7 +793,7 @@ export class LeaseEngine {
         }
       }
       if (await goneWithin(launch, entry.signaled.length ? 20_000 : 0)) {
-        s.remove(s.find(record.id)!);
+        s.remove(s.require(record.id));
         if (entry.action === "kept") entry.action = "removed";
       } else {
         entry.action = "kept";
@@ -889,7 +894,7 @@ export class LeaseEngine {
       };
       s.replace(replaced, ordinary);
       await this.runLaunch(s, ordinary.id, avd.name, port, { createdHere: true });
-      const launched = (s.find(ordinary.id)!.record as { launch: Launch }).launch;
+      const launched = (s.require(ordinary.id).record as { launch: Launch }).launch;
       return { id: ordinary.id, launch: launched, serial: ordinary.serial, path: avd.path };
     });
     if ("existing" in claim) return { avdName: request.name, serial: claim.existing as string, booted: false, started: false, handle: null };
@@ -906,7 +911,7 @@ export class LeaseEngine {
       if (record && record.launch?.id === claim.launch!.id) {
         if (registered && record.state === "booting") { s.remove(stored!); return; }
         if (record.state === "stopping") {
-          if (await s.finishStopping(stored!)) s.remove(s.find(record.id)!);
+          if (await s.finishStopping(stored!)) s.remove(s.require(record.id));
           fail("EMULATOR_START_FAILED", `${request.name} was stopped while starting`, { recover: !!s.find(record.id) });
         }
         if (record.state !== "booting") fail("EMULATOR_START_FAILED", `${request.name} did not register`, { recover: true });
@@ -919,11 +924,11 @@ export class LeaseEngine {
         }
         if (state === "own-registered") {
           if (!(await s.stop(stored!, state))) fail("EMULATOR_START_FAILED", `${request.name} did not register and is not confirmed gone`, { recover: true });
-          s.remove(s.find(record.id)!);
+          s.remove(s.require(record.id));
           fail("EMULATOR_START_FAILED", `${request.name} did not register in time`);
         }
         if (state === "foreign" || (state === "absent" && (await s.gone(record)))) {
-          s.remove(s.find(record.id)!);
+          s.remove(s.require(record.id));
           fail("EMULATOR_START_FAILED", `${request.name} did not register in time`);
         }
         s.write(withState(record as LeaseFileRecord, "failed"));
@@ -1004,7 +1009,7 @@ export class LeaseEngine {
       s.replace(stored, stopping);
       await s.kill(request.serial);
       if (!(await s.gone(stopping))) fail("LEASE_NOT_GONE", `${listed.name} is not confirmed gone`, { serial: request.serial });
-      s.remove(s.find(stopping.id)!);
+      s.remove(s.require(stopping.id));
       return { avdName: listed.name, serial: request.serial, stopped: true };
     });
   }
@@ -1058,7 +1063,7 @@ export class LeaseEngine {
       // Reconcile the AVD files: an inconsistent result keeps the record for recover to report.
       // Members left in the group after hold's kills may still write: keep the record for
       // R4 and recover. Otherwise the writer is gone; consistent files remove the record.
-      if (sdk && !result.groupSurvivors && (await (this.deps.sdkFilesConsistent ?? (async () => true))(sdk))) s.remove(s.find(sdk.id)!);
+      if (sdk && !result.groupSurvivors && (await (this.deps.sdkFilesConsistent ?? (async () => true))(sdk))) s.remove(s.require(sdk.id));
       if (result.timedOut) fail("LEASE_COMMAND_TIMEOUT", `${operation} ${name} reached its time limit and was terminated`, { recover: !!(sdk && s.find(sdk.id)) });
       return result;
     });

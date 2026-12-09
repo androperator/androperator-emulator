@@ -68,6 +68,10 @@ export class FakeLeaseHost implements LeaseHost {
   signalsIgnored = false;
   /** The SDK command's hold reports members still in its group after its kills. */
   sdkGroupSurvivors = 0;
+  /** Guest shell commands fail with this Node system error code (the ADB server went away). */
+  shellSystemError: string | null = null;
+  /** Times the AVD list was read outside a lock section. */
+  avdReadsUnlocked = 0;
   psFails = false;
   /** After a console kill, the emulator lingers offline with a dead console for this long. */
   killLingerMs = 0;
@@ -185,7 +189,10 @@ export class FakeLeaseHost implements LeaseHost {
     };
   }
 
-  async avds(): Promise<AvdInfo[]> { return this.avdList; }
+  async avds(): Promise<AvdInfo[]> {
+    if (!this.locked) this.avdReadsUnlocked++;
+    return this.avdList;
+  }
   async resolveAvd(name: string): Promise<string | null> { return this.avdList.find((a) => a.name === name)?.path ?? null; }
 
   async adbDevices(): Promise<AdbDevice[]> {
@@ -201,6 +208,7 @@ export class FakeLeaseHost implements LeaseHost {
 
   async shell(serial: string, command: string): Promise<ShellResult> {
     const emulator = this.emulator(serial);
+    if (this.shellSystemError) throw Object.assign(new Error(`connect ${this.shellSystemError}`), { code: this.shellSystemError });
     if (!emulator?.listed || !emulator.guestOk || emulator.offline) throw new Error("device offline");
     const ok = (stdout = ""): ShellResult => ({ stdout, stderr: "", exitCode: 0 });
     if (command === "cat /proc/sys/kernel/random/boot_id") return ok(`${emulator.bootId}\n`);
