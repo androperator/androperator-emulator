@@ -31,7 +31,7 @@ keeps today's unleased behavior, and `lease` commands fail with
 | Boot ID | `/proc/sys/kernel/random/boot_id` read from the guest. It changes on every guest boot but is restored by a snapshot load. |
 | Session | `{serial, bootId, process}`: a boot ID together with the identity of the emulator process serving the serial. A device is in a recorded session only when the serial lists the directory, the boot ID read from it matches, **and** its emulator process matches the recorded identity. The process identity rules out a snapshot restore of the same boot ID in another process. |
 | Marker | `/data/local/tmp/androperator-lease` on the guest, holding the lease ID. Written with read-back, removed with an on-device compare-and-delete. |
-| Cannot tell | ADB or `ps`/`lsof` failed, or a device or process could not be identified. Unless a rule says otherwise, an operation that cannot tell fails `ADB_QUERY_FAILED` and changes nothing. |
+| Cannot tell | ADB or `ps`/`lsof` failed or reached its time limit, or a device or process could not be identified. Unless a rule says otherwise, an operation that cannot tell fails `ADB_QUERY_FAILED` and changes nothing. |
 | Endpoint | The ADB server a record's device actions go through, normalized (see [lease-protocol.md](lease-protocol.md#adb-endpoint)). |
 | Held command | A command run under `lease-helper hold`, so the fleet lock stays held until it and its descendants exit, even if Node dies. Every held command has a time limit the helper enforces (see [lease-protocol.md](lease-protocol.md#held-commands)): at the limit it terminates the command's process group, so a hung command does not keep the lock (see [Documented limits](#documented-limits) for the exceptions). Device commands are held commands run through the package's held device client, which also exits on its own at a shorter per-command limit; a timed-out device command is "cannot tell". |
 | Continuation section | A lock section that completes an operation already under way: registration bookkeeping, finalize, boot timeout. |
@@ -120,8 +120,9 @@ never none. An unreadable `leases/` directory is an error, never an empty fleet.
 7. Ports are allocated only by the [port rule](#port-allocation).
 8. The package sends **no automatic host signals**. Signals are sent only by
    `lease recover`, after re-verifying the recorded process identity, and by
-   `lease-helper hold` to its own child's process group when the held command
-   reaches its time limit. The helper is that child's parent and has not reaped it,
+   `lease-helper hold` to its own child's process group: SIGTERM when the held
+   command reaches its time limit, and SIGKILL on every exit, before reaping, to end
+   any member left behind. The helper is that child's parent and has not reaped it,
    so neither the PID nor the group can have been reused.
 9. Every device action goes through the record's endpoint. Remote endpoints are
    refused everywhere.

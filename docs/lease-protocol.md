@@ -253,7 +253,19 @@ settings writes) run under `lease-helper hold` as the package's **held device cl
 The ADB server is started (outside any lock-inheriting process) before a held
 command is dispatched; if it is gone by dispatch time, the held command fails and
 nothing is started under the lock. `RuntimeConfig.adb` and `RuntimeConfig.runner`
-are not used for held commands; they remain available for unguarded reads.
+are not used for held commands or for anything else inside a lock section.
+
+### Reads inside a lock section
+
+Every observation a lock section makes has a total time limit, so a wedged guest,
+adbd, console or host tool cannot keep the lock held: ADB server queries
+(`host:devices-l`) 10 s, guest shell commands (boot ID reads, marker writes,
+read-backs and compare-and-delete) 15 s, console `avd name` 5 s, and `ps`, `lsof`,
+`sysctl` and `lease-helper procinfo` 10 s each. Guest and server commands use the
+package's own ADB socket client against the record's endpoint, not
+`RuntimeConfig.adb`. A command that reaches its limit is "cannot tell" for the
+operation (a marker write that times out is a failed marker write). Each limit
+covers connecting, sending and reading the whole reply, not just idle time.
 
 ## Emulator option allowlist
 
