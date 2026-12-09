@@ -176,6 +176,7 @@ or a device could not be identified), operations fail with the existing
 | `LEASE_BOOT_UNCONFIRMED` | The device's session (boot ID or serving emulator process) could not be read, during finalization or while classifying a record. |
 | `LEASE_MARKER_FAILED` | The marker could not be written and read back. |
 | `LEASE_HANDOFF_FAILED` | An idle handoff could not complete; the emulator stays idle. |
+| `LEASE_COMMAND_TIMEOUT` | A held command reached its time limit and the helper terminated its process group. |
 | `LEASE_NOT_GONE` | The emulator or a writer is not confirmed gone; the record is kept. `details.recover` is true when `lease recover --avd` is the next step. |
 | `LEASE_PORT_BUSY` | The requested or pinned port is not free. |
 | `LEASE_TARGET_CHANGED` | A pinned target no longer matches. |
@@ -202,10 +203,22 @@ Records store the normalized endpoint; operations through another endpoint fail
 (`RuntimeConfig.adbEndpoint`); a runner that cannot is refused for lease
 operations.
 
-## Held device commands
+## Held commands
 
-Device commands that must not outlive the lock (`emu kill`, guarded settings
-writes) run under `lease-helper hold` as the package's **held device client**,
+`lease-helper hold --timeout-ms T` runs a command as a child in its own process
+group while the fleet lock stays held (helper protocol 2 adds `--timeout-ms`, which
+`hold` requires). If the child has not exited after `T` ms (counted from the fork),
+the helper sends SIGTERM to the child's process group, waits up to 5 s, then sends
+SIGKILL to the group, reaps the child, reports `{ok: true, role: "exit",
+timedOut: true, signal}` and exits 4. The helper has not reaped the child before
+signaling, so the PID and the group cannot have been reused. Limits: 45 s for the
+held device client (a backstop; the client limits itself first) and 120 s for SDK
+commands.
+
+### Held device commands
+
+Device commands whose dispatch must stay under the lock (`emu kill`, guarded
+settings writes) run under `lease-helper hold` as the package's **held device client**,
 `node dist/heldDeviceClient.js`, not the `adb` binary. The client:
 
 - speaks the ADB smart-socket protocol directly to the record's endpoint
@@ -222,7 +235,8 @@ writes) run under `lease-helper hold` as the package's **held device client**,
   `{ok: false, timedOut: true}`, so a hung emulator or adbd never keeps the fleet
   lock held. A timed-out command is "cannot tell" for the operation that sent it
   (a timed-out `kill` is a shutdown that was not confirmed; the gone barrier
-  decides what happens next).
+  decides what happens next; a timed-out settings write fails `ADB_QUERY_FAILED`
+  with `details.mayHaveApplied: true`).
 - exits with the command's result: `{ok, stdout, exitCode}` on stdout.
 
 The ADB server is started (outside any lock-inheriting process) before a held

@@ -33,7 +33,7 @@ keeps today's unleased behavior, and `lease` commands fail with
 | Marker | `/data/local/tmp/androperator-lease` on the guest, holding the lease ID. Written with read-back, removed with an on-device compare-and-delete. |
 | Cannot tell | ADB or `ps`/`lsof` failed, or a device or process could not be identified. Unless a rule says otherwise, an operation that cannot tell fails `ADB_QUERY_FAILED` and changes nothing. |
 | Endpoint | The ADB server a record's device actions go through, normalized (see [lease-protocol.md](lease-protocol.md#adb-endpoint)). |
-| Held command | A command run under `lease-helper hold`, so the fleet lock stays held until it and its descendants exit, even if Node dies. Device commands are held commands run through the package's held device client, which exits on its own when a command reaches its time limit (see [lease-protocol.md](lease-protocol.md#held-device-commands)); a timed-out command is "cannot tell". |
+| Held command | A command run under `lease-helper hold`, so the fleet lock stays held until it and its descendants exit, even if Node dies. Every held command has a time limit the helper enforces (see [lease-protocol.md](lease-protocol.md#held-commands)): at the limit it terminates the command's process group, so no hung command keeps the lock. Device commands are held commands run through the package's held device client, which also exits on its own at a shorter per-command limit; a timed-out device command is "cannot tell". |
 | Continuation section | A lock section that completes an operation already under way: registration bookkeeping, finalize, boot timeout. |
 
 ## Records
@@ -119,7 +119,10 @@ never none. An unreadable `leases/` directory is an error, never an empty fleet.
    - completing an interrupted replacement ([reconcile](#reconcile) R0).
 7. Ports are allocated only by the [port rule](#port-allocation).
 8. The package sends **no automatic host signals**. Signals are sent only by
-   `lease recover`, after re-verifying the recorded process identity.
+   `lease recover`, after re-verifying the recorded process identity, and by
+   `lease-helper hold` to its own child's process group when the held command
+   reaches its time limit. The helper is that child's parent and has not reaped it,
+   so neither the PID nor the group can have been reused.
 9. Every device action goes through the record's endpoint. Remote endpoints are
    refused everywhere.
 10. When the records of a directory number more than one, the directory is in
@@ -467,12 +470,16 @@ Skipped records are left untouched and the other records are still processed. No
 records before reconcile: `LEASE_NOT_FOUND`. Records reconcile removed are reported
 with `action: "removed"`; if none remain, recover succeeds.
 
-Then, for each record not skipped. If its device state cannot be classified
-("cannot tell", including a fleet-wide ADB failure) and its own launch is alive
-(which needs no ADB), recover marks it `stopping` and goes straight to step 4's signal path, which targets the
-exact recorded identity; step 6 then keeps it unless the barrier can be checked.
-Any other record whose state cannot be classified is kept unchanged (`kept`,
-`ADB_QUERY_FAILED`).
+Then, for each record not skipped. A record whose only classification failure is
+`LEASE_BOOT_UNCONFIRMED` (its serial is listed for the directory but its boot ID or
+serving emulator process cannot be read) is not "cannot tell" here: as
+[Classifications](#classifications) says, recover marks it `stopping` (step 2) and
+classifies it again under the `stopping` rule. Otherwise, if its device state cannot
+be classified ("cannot tell", including a fleet-wide ADB failure) and its own launch
+is alive (which needs no ADB), recover marks it `stopping` and goes straight to step
+4's signal path, which targets the exact recorded identity; step 6 then keeps it
+unless the barrier can be checked. Any other record whose state cannot be classified
+is kept unchanged (`kept`, `ADB_QUERY_FAILED`).
 
 1. If its device state is `foreign` and it is not `stopping`: discard ownership (as
    release does) and go to the next record.
@@ -540,7 +547,7 @@ start with maintenance off.
 | any other record | any | refuse `LEASE_RESERVED` |
 | none | ADB lists it | return the existing serial with `started: false` |
 | none | running, ADB does not list it | refuse `EMULATOR_ALREADY_RUNNING` ("starting or stopping; retry") |
-| none | not running | allocate a port, write `ordinary/booting`, launch, wait unlocked for registration. Then (continuation section): if the record is still the same generation and still `ordinary/booting`, remove it; if it is the same generation but another operation marked it `stopping`, leave it to that stop and fail `EMULATOR_START_FAILED`; if it is gone, succeed only if own launch is registered by the launch handle's identity. Boot completion is awaited after that. Registration timeout (continuation section, same generation, and still `ordinary/booting`; a record another operation marked `stopping` is finished with F and removed only if the barrier passes): `own-registered`: S, then remove (if the barrier fails, the record stays `ordinary/stopping`); `foreign`, or `absent` with the barrier passing: remove; otherwise mark `ordinary/failed` and keep it. Fail `EMULATOR_START_FAILED` (`details.recover = true` when kept). |
+| none | not running | allocate a port, write `ordinary/booting`, launch, wait unlocked for registration. Then (continuation section): if the record is still the same generation and still `ordinary/booting`, remove it; if it is the same generation but another operation marked it `stopping`, finish it with F (remove it only if the barrier passes) and fail `EMULATOR_START_FAILED` (`details.recover = true` when kept); if it is gone, succeed only if own launch is registered by the launch handle's identity. Boot completion is awaited after that. Registration timeout (continuation section, same generation, and still `ordinary/booting`; a record another operation marked `stopping` is finished with F and removed only if the barrier passes): `own-registered`: S, then remove (if the barrier fails, the record stays `ordinary/stopping`); `foreign`, or `absent` with the barrier passing: remove; otherwise mark `ordinary/failed` and keep it. Fail `EMULATOR_START_FAILED` (`details.recover = true` when kept). |
 
 `start NAME --lease ID` acts on that lease, after the checks `lease restart` makes
 for expiry, endpoint and conflict, and only when the lease's directory is the
@@ -579,7 +586,7 @@ Only these `avdmanager` operations write `sdk` records.
 | `lease` | refuse `LEASE_HELD`; leased delete, replace and wipe-and-start are refused in the first release |
 | other record (left by reconcile, except a removable `idle`) | refuse `LEASE_RESERVED` |
 | any, running | refuse `EMULATOR_ALREADY_RUNNING` |
-| none or `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command (the record stores helper and child identities and process group before permission), wait for exit, reconcile files, remove the record. If Node dies, the record stays until R4 or `lease recover` proves the writer gone. |
+| none or `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command with a 120 s limit (the record stores helper and child identities and process group before permission), wait for exit, reconcile files, and remove the record if they are consistent; if not, keep it for `lease recover` to report. A command that reached its limit (the helper terminated its group) fails `LEASE_COMMAND_TIMEOUT` after the same file check. If Node dies, the record stays until R4 or `lease recover` proves the writer gone. |
 
 `create` also checks the new name: an existing record or AVD with that name, or a
 directory another AVD uses, refuses.
@@ -615,7 +622,12 @@ reused.
   Checks detect a changed session; nothing prevents it. An outside tool can also
   start an emulator between a check and a device command in the same section.
 - An ADB command already dispatched by a killed CLI outside the package may still
-  finish. Held commands keep the lock until they exit.
+  finish. Held commands keep the lock until they exit or reach their time limit.
+- A guarded settings write that times out may still take effect on the guest after
+  the lock is released: closing the host connection does not cancel a command the
+  guest already started. The write reports `ADB_QUERY_FAILED` with
+  `details.mayHaveApplied: true`, and the caller must treat the setting as unknown.
+  A timed-out `kill` needs no such note: the gone barrier decides.
 - Work already dispatched by a holder when its lease changes is not recalled.
 - A descendant that both closes the inherited lock descriptor and leaves its
   process group escapes the SDK-writer and held-command detection.
