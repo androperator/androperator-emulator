@@ -588,8 +588,8 @@ and changes nothing; `lease restart --window` gives a window.
 
 Resolve the directory under the lock through `emu avd name` on `S`
 (unidentifiable: refuse `ADB_QUERY_FAILED`; not listed: `EMULATOR_NOT_RUNNING`; a
-name that resolves to no local AVD: refuse `EMULATOR_NOT_RUNNING` with
-`details.unknownAvd`, since the package manages only local AVDs).
+name that resolves to no local AVD: refuse `EMULATOR_UNKNOWN_AVD` with the name,
+since the package manages only local AVDs).
 
 | Records of the directory | Result |
 | --- | --- |
@@ -634,10 +634,10 @@ A pinned target is `{avd, path, serial, session, authority}`:
 | --- | --- |
 | a launch handle from a guarded ordinary start | `unleased`. The directory has no record, and own launch is registered by the handle's identity (PID, start time, process group) on the handle's serial. The session is read and pinned. A superseded or unidentifiable launch refuses `LEASE_TARGET_CHANGED`. |
 | a lease ID | `lease`. The record is `ready`, not expired, endpoint matches, and the device check of `lease check` passes. The lease's session is pinned. |
-| a serial (provisioning of an existing boot) | `unleased`. The directory has no record and ADB lists it on that serial. The session is read and pinned at selection. |
+| a serial (provisioning of an existing boot) | `unleased`. The serial's console names a local AVD (a name that resolves to no local AVD refuses `EMULATOR_UNKNOWN_AVD`), its directory has no record, no record of any directory or orphan carries that serial or is filed under that name, and ADB lists it on that serial. The session is read and pinned at selection. |
 
 Each write, under the lock: the authority still holds (lease: same ID, `ready`, not
-expired; unleased: the directory still has no record; a handle-issued target also
+expired; unleased: the directory still has no record and no record of any directory or orphan carries the serial or is filed under the AVD's name; a handle-issued target also
 rechecks that the handle's launch process identity still matches), and the device
 is in the pinned session. Then the write runs as a held command through the held
 device client. Any mismatch refuses `LEASE_TARGET_CHANGED`, and the target is not

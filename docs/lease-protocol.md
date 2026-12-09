@@ -136,7 +136,7 @@ These replace the current `start` and `stop`.
 | Command | Data |
 | --- | --- |
 | `start NAME [--mode cold|quick|wipe] [--headless] [--lease ID]` (`--mode` is refused with `--lease`: `LEASE_OPTION_REFUSED`) | `{avdName, serial, booted, started}`. `--mode` defaults to `cold` (`-no-snapshot-load -no-boot-anim`, today's boot); `quick` loads the quickboot snapshot. The default remains a window with audio; `--headless` adds `-no-window -no-audio` (as today). `started` is false when the AVD was already running unleased, or, with `--lease`, already running in the lease's session. With `--lease`, a stopped leased AVD is restarted as `lease restart`, and a different AVD refuses `LEASE_WRONG_DEVICE`. |
-| `stop --serial S [--lease ID]` | `{avdName, serial, stopped}`. With `--lease`, it is `lease release --stop`; `S` must be the lease's serial, else `LEASE_WRONG_DEVICE`. |
+| `stop --serial S [--lease ID]` | `{avdName, serial, stopped}`. With `--lease`, it is `lease release --stop`; `S` must be the lease's serial, else `LEASE_WRONG_DEVICE`. An emulator whose console names an AVD this host does not define refuses `EMULATOR_UNKNOWN_AVD`. |
 
 `create`, `delete` and `storage` keep their arguments and results; on supported
 Macs they run as guarded SDK mutations.
@@ -176,6 +176,7 @@ or a device could not be identified), operations fail with the existing
 | `LEASE_BOOT_UNCONFIRMED` | The device's session (boot ID or serving emulator process) could not be read, during finalization or while classifying a record. |
 | `LEASE_MARKER_FAILED` | The marker could not be written and read back. |
 | `LEASE_HANDOFF_FAILED` | An idle handoff could not complete; the emulator stays idle. |
+| `EMULATOR_UNKNOWN_AVD` | The emulator runs an AVD this host does not define (deleted while it ran, or from another AVD home); the package does not stop it or pin it. |
 | `LEASE_COMMAND_TIMEOUT` | A held command reached its time limit and the helper terminated its process group. |
 | `LEASE_NOT_GONE` | The emulator or a writer is not confirmed gone; the record is kept. `details.recover` is true when `lease recover --avd` is the next step. |
 | `LEASE_PORT_BUSY` | The requested or pinned port is not free. |
@@ -309,7 +310,7 @@ Additions, all asynchronous and all refusing with the codes above:
 | `acquireLease(config, request)`, `checkLease(config, {lease, serial?, avds?})`, `renewLease(config, {lease, ttlSeconds})`, `restartLease(config, {lease, …})`, `releaseLease(config, {lease, stop})`, `recoverLease(config, {avd})`, `setLeaseMaintenance(config, on)` | the `lease` commands |
 | `startEmulator(config, {name, mode, options?, lease?})` | guarded start; returns `{avdName, serial, booted, started, handle}` where `handle` is an opaque launch handle |
 | `stopEmulator(config, {serial, lease?})` | guarded stop |
-| `pinTarget(config, {handle} | {lease} | {serial})` | issues a pinned target only when registration matches the handle's generation (or the lease is `ready`, or the serial's AVD has no record) under the lock; refuses `LEASE_TARGET_CHANGED` otherwise |
+| `pinTarget(config, {handle} | {lease} | {serial})` | issues a pinned target only when registration matches the handle's generation (or the lease is `ready`, or the serial runs a local AVD and no record, orphans included, has that AVD's name or that serial) under the lock; refuses `LEASE_TARGET_CHANGED` otherwise |
 | `writeDeviceSetting(config, target, {namespace, key, value})` | guarded settings write through the held device client |
 
 Guarded SDK mutations keep their names: `createAvd(config, options)` and
