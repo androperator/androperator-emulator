@@ -1009,4 +1009,27 @@ describe("engine review round 1", () => {
     corruptExpected = true;
     await rejects(engine.pinTarget({ handle: started.handle! }), "LEASE_TARGET_CHANGED");
   });
+
+  test("a guarded stop over an idle record filed in another case writes the same file", async () => {
+    host.addAvd("Pixel_9");
+    host.runEmulator("pixel_9", 5556);
+    const lease = await acquire({ avd: "Pixel_9", takeRunning: true });
+    await engine.release({ lease: lease.lease });
+    const stopped = await engine.stopOrdinary({ serial: "emulator-5556" });
+    assert.equal(stopped.stopped, true);
+    assert.deepEqual(readdirSync(join(root, "leases")).filter((f) => f.endsWith(".json")), []);
+  });
+
+  test("reclaiming an expired record filed in another case replaces it in place", async () => {
+    host.addAvd("Pixel");
+    const old = await acquire({ avd: "Pixel", ttlSeconds: 60 });
+    host.stopEmulator(host.emulator(old.serial)!);
+    host.avdList = [];
+    host.addAvd("pixel");
+    host.advance(61_000);
+    const lease = await acquire({ avd: "pixel", reclaim: true });
+    assert.equal(lease.avd, "pixel");
+    assert.deepEqual(readdirSync(join(root, "leases")).filter((f) => f.endsWith(".json")), ["Pixel.json"]);
+    assert.equal(store.read().records[0].record.id, lease.lease);
+  });
 });

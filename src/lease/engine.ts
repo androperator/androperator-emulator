@@ -987,7 +987,7 @@ export class LeaseEngine {
       const released = await this.release({ lease, stop: true });
       return { avdName: released.avd, serial: request.serial, stopped: released.stopped };
     }
-    return this.section(async (s) => {
+    return this.section(async (s, avds) => {
       const listed = (await s.see.adb()).find((entry) => entry.serial === request.serial);
       if (!listed) fail("EMULATOR_NOT_RUNNING", `${request.serial} is not running`, { serial: request.serial });
       if (listed.path === null) fail("EMULATOR_UNKNOWN_AVD", `${request.serial} runs ${listed.name}, an AVD this host does not define`, { serial: request.serial, name: listed.name });
@@ -1005,7 +1005,8 @@ export class LeaseEngine {
       const session: Session = { bootId, process: process.identity };
       const now = this.host.now();
       const stopping: LeaseFileRecord = {
-        schema: 2, kind: "ordinary", id: `res-${this.host.randomHex()}`, avd: listed.name, path, state: "stopping",
+        // Filed under the AVD's own name, not the console's spelling of it.
+        schema: 2, kind: "ordinary", id: `res-${this.host.randomHex()}`, avd: findAvd(avds, listed.name)?.name ?? listed.name, path, state: "stopping",
         endpoint: this.host.endpoint.key, serial: request.serial, port: Number(request.serial.replace("emulator-", "")), note: null,
         createdAt: iso(now), updatedAt: iso(now), session, launch: null, stoppingSince: iso(now), replaces: record?.id ?? null,
       };

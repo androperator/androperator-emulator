@@ -109,13 +109,13 @@ export class LeaseStore {
 
   /** Atomic replace: temporary file in leases/, fsync, rename, fsync the directory. */
   write(record: LeaseFileRecord): string {
-    const file = this.fileFor(record.avd);
-    // On APFS a differently cased file is the same file: never let one name's write
-    // replace another name's record.
+    // On APFS a file whose name differs only in case is the same file, and a rename onto
+    // it keeps the existing name: name the file as it already exists. Callers find such a
+    // record through case-insensitive lookups and replace it deliberately.
     let entries: string[] = [];
     try { entries = readdirSync(this.leases); } catch { /* read() reports an unreadable directory */ }
-    const clash = entries.find((entry) => entry.endsWith(".json") && entry !== `${record.avd}.json` && entry.toLowerCase() === `${record.avd}.json`.toLowerCase());
-    if (clash) fail("LEASE_STORE_ERROR", `Refusing to write ${record.avd}: ${clash} is filed under a name that differs only in case`, { file: join(this.leases, clash) });
+    const existing = entries.find((entry) => entry.endsWith(".json") && entry.toLowerCase() === `${record.avd}.json`.toLowerCase());
+    const file = existing ? join(this.leases, existing) : this.fileFor(record.avd);
     const text = `${JSON.stringify(record, null, 2)}\n`;
     // Never write what read() would call corrupt: such a record blocks its AVD until deleted by hand.
     const checked = parseRecord(text, record.avd, file);

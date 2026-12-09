@@ -70,10 +70,11 @@ export class Section {
     this.reread();
   }
 
-  /** Writes `successor`, then removes `replaced` when it was filed under another name. */
+  /** Writes `successor`, then removes `replaced` when it was filed under another name
+   * (names that differ only in case are one file, which the write already replaced). */
   replace(replaced: StoredRecord | undefined, successor: LeaseFileRecord): void {
     this.write(successor);
-    if (replaced && replaced.name !== successor.avd) {
+    if (replaced && nameKey(replaced.name) !== nameKey(successor.avd)) {
       const current = this.fleet.records.find((stored) => stored.file === replaced.file);
       if (current) this.remove(current);
     }
