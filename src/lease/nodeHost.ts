@@ -18,7 +18,17 @@ import type { AvdInfo, Binaries, HeldResult, LaunchOutcome, LaunchProgress, Laun
 import type { ProcessIdentity } from "./records.js";
 import type { LeaseStore } from "./store.js";
 
-const run = promisify(execFile);
+const execFileAsync = promisify(execFile);
+
+/**
+ * Runs a host tool (`ps`, `lsof`, `sysctl`, `lease-helper procinfo`) with a total time
+ * limit, so a wedged tool cannot keep a lock section open (docs/lease-protocol.md,
+ * "Reads inside a lock section"). At the limit the tool is killed and the call rejects.
+ */
+export function runHostCommand(file: string, args: string[], options: { maxBuffer?: number; timeoutMs?: number } = {}) {
+  return execFileAsync(file, args, { maxBuffer: options.maxBuffer, timeout: options.timeoutMs ?? 10_000, killSignal: "SIGKILL" });
+}
+const run = runHostCommand;
 const HELD_CLIENT = join(dirname(fileURLToPath(import.meta.url)), "heldDeviceClient.js");
 
 /** Reads JSON lines from a stream; null means it ended. */

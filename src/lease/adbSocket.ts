@@ -71,15 +71,23 @@ class Reader {
   }
 }
 
+/**
+ * Connects with one deadline for the whole command: connecting, sending and reading the
+ * full reply. At the deadline the socket is destroyed, which fails any pending read.
+ */
 function open(port: number, timeoutMs: number): Promise<{ socket: Socket; reader: Reader }> {
   return new Promise((resolve, reject) => {
     const socket = connect({ host: "127.0.0.1", port });
-    const timer = setTimeout(() => { socket.destroy(); reject(new Error(`timed out after ${timeoutMs} ms`)); }, timeoutMs);
-    socket.once("error", (error) => { clearTimeout(timer); reject(error); });
+    const timer = setTimeout(() => {
+      const error = new Error(`timed out after ${timeoutMs} ms`);
+      socket.destroy(error);
+      reject(error);
+    }, timeoutMs);
+    socket.once("close", () => clearTimeout(timer));
+    socket.once("error", (error) => reject(error));
     socket.once("connect", () => {
-      clearTimeout(timer);
       socket.removeAllListeners("error");
-      socket.setTimeout(timeoutMs, () => socket.destroy(new Error(`timed out after ${timeoutMs} ms`)));
+      socket.on("error", () => undefined);
       resolve({ socket, reader: new Reader(socket) });
     });
   });
