@@ -53,6 +53,8 @@ export interface HeldResult {
   timedOut?: boolean;
   /** Members still alive in the command's group after the helper's kills (normally 0). */
   groupSurvivors?: number;
+  /** False when the helper exited without its exit report (killed, or a wait failed). */
+  exitReported?: boolean;
 }
 
 export interface Binaries {

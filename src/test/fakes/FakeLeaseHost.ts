@@ -68,6 +68,8 @@ export class FakeLeaseHost implements LeaseHost {
   signalsIgnored = false;
   /** The SDK command's hold reports members still in its group after its kills. */
   sdkGroupSurvivors = 0;
+  /** The SDK command's helper dies without an exit report. */
+  sdkNoExitReport = false;
   /** Guest shell commands fail with this Node system error code (the ADB server went away). */
   shellSystemError: string | null = null;
   /** Times the AVD list was read outside a lock section. */
@@ -163,6 +165,7 @@ export class FakeLeaseHost implements LeaseHost {
         if (this.sdkHelperFails) fail("LEASE_HELPER_UNAVAILABLE", "lease-helper hold did not report its identity");
         identified({ pid: 77, startSec: 1, startUsec: 1 }, { pid: 78, startSec: 1, startUsec: 2 }, 77);
         if (this.heldTimesOut) return { ok: false, stdout: "", exitCode: -1, timedOut: true } as HeldResult;
+        if (this.sdkNoExitReport) return { ok: false, stdout: "", exitCode: -1, exitReported: false } as HeldResult;
         return { ok: true, stdout: "", exitCode: 0, groupSurvivors: this.sdkGroupSurvivors } as HeldResult;
       },
       launch: async (request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome> => {

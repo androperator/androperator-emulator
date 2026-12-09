@@ -178,6 +178,8 @@ export class NodeHost implements LeaseHost {
       // The helper's exit report says whether it terminated the command at its time
       // limit; the program's own exit status (which may be any number) does not.
       const groupSurvivors = typeof exit?.groupSurvivors === "number" ? exit.groupSurvivors : 0;
+      // Without its exit report the helper may have died while the command still runs.
+      if (exit?.ok !== true || exit.role !== "exit") return { ok: false, stdout, exitCode: -1, timedOut: false, groupSurvivors, exitReported: false };
       if (exit?.timedOut === true) return { ok: false, stdout, exitCode: -1, timedOut: true, groupSurvivors };
       const line = stdout.trim().split("\n").pop() ?? "";
       try {

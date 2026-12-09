@@ -1,6 +1,7 @@
 // The lease root: records, maintenance switch and launch logs (docs/lease-states.md,
 // "Terms" and "Records"). Every function here runs inside a fleet-lock section.
-import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync, chmodSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync, chmodSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -10,6 +11,23 @@ import { parseRecord, type CorruptRecord, type LeaseFileRecord } from "./records
 export function defaultLeaseRoot(): string {
   // getpwuid, never $HOME: every tool on the account must agree on one root.
   return join(userInfo().homedir, ".androperator", "emulators");
+}
+
+/** Whether `path` lies on a local filesystem, from `/sbin/mount` output: the longest
+ * mount point containing it must carry the `local` flag. The fleet lock and atomic
+ * record writes rely on local semantics, so network filesystems are refused. */
+export function mountIsLocal(mountOutput: string, path: string): boolean {
+  let best: { point: string; local: boolean } | null = null;
+  for (const line of mountOutput.split("\n")) {
+    const match = / on (.+) \(([^()]*)\)$/.exec(line.trim());
+    if (!match) continue;
+    const point = match[1];
+    const contains = point === "/" || path === point || path.startsWith(`${point}/`);
+    if (contains && (!best || point.length > best.point.length)) {
+      best = { point, local: match[2].split(",").map((flag) => flag.trim()).includes("local") };
+    }
+  }
+  return best?.local === true;
 }
 
 export interface StoredRecord {
@@ -50,6 +68,11 @@ export class LeaseStore {
     } catch (error) {
       fail("LEASE_STORE_ERROR", `Cannot prepare the lease root ${this.root}: ${(error as Error).message}`, { root: this.root });
     }
+    let local = false;
+    try {
+      local = mountIsLocal(execFileSync("/sbin/mount", { encoding: "utf8", timeout: 5_000 }), realpathSync(this.root));
+    } catch { /* cannot tell: refused below */ }
+    if (!local) fail("LEASE_STORE_ERROR", `The lease root ${this.root} is not on a local filesystem`, { root: this.root });
   }
 
   fileFor(name: string): string {

@@ -21,7 +21,7 @@ beforeEach(() => {
   host = new FakeLeaseHost();
   store = new LeaseStore(root);
   store.ensure();
-  engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]) });
+  engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]), avdHome: "/avds" });
 });
 let corruptExpected = false;
 beforeEach(() => { corruptExpected = false; });
@@ -731,7 +731,7 @@ describe("engine review round 1", () => {
 
   test("an SDK command that leaves inconsistent AVD files keeps its record for recover", async () => {
     host.addAvd("Pixel");
-    engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]), sdkFilesConsistent: async () => false });
+    engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]), avdHome: "/avds", sdkFilesConsistent: async () => false });
     await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]);
     const saved = record("Pixel") as Record<string, any>;
     assert.equal(saved.kind, "sdk");
@@ -928,5 +928,23 @@ describe("engine review round 1", () => {
     // With no record left, the running emulator still refuses the name.
     rmSync(join(root, "leases", "Gone.json"));
     await rejects(engine.sdkMutation("delete", "Gone", "/sdk/avdmanager", []), "EMULATOR_ALREADY_RUNNING");
+  });
+
+  test("a guarded create refuses a directory another AVD uses, and files its record under that directory", async () => {
+    // Y's .ini points at X.avd (an alias layout); creating X would write Y's directory.
+    host.addAvd("Y", { path: "/avds/X.avd" });
+    await rejects(engine.sdkMutation("create", "X", "/sdk/avdmanager", ["create", "avd", "-n", "X"]), "INVALID_ARGUMENT");
+    // A path argument would place the AVD where the package cannot check it.
+    await rejects(engine.sdkMutation("create", "Z", "/sdk/avdmanager", ["create", "avd", "-n", "Z", "-p", "/avds/X.avd"]), "INVALID_ARGUMENT");
+    host.sdkGroupSurvivors = 1;
+    await engine.sdkMutation("create", "Fresh", "/sdk/avdmanager", ["create", "avd", "-n", "Fresh"]);
+    assert.equal((record("Fresh") as { path: string }).path, "/avds/Fresh.avd");
+  });
+
+  test("an SDK command whose helper gave no exit report keeps its record", async () => {
+    host.addAvd("Pixel");
+    host.sdkNoExitReport = true;
+    await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]);
+    assert.equal(record("Pixel").kind, "sdk");
   });
 });

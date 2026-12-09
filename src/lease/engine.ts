@@ -75,6 +75,8 @@ export interface EngineDeps {
   store: LeaseStore;
   containment: ContainmentAllowlist;
   sdkFilesConsistent?: (record: Extract<LeaseFileRecord, { kind: "sdk" }>) => Promise<boolean>;
+  /** Where `create` places a new AVD's directory (`<avdHome>/<name>.avd`). */
+  avdHome: string;
 }
 
 export class LeaseEngine {
@@ -1035,7 +1037,13 @@ export class LeaseEngine {
   async sdkMutation(operation: "create" | "replace" | "delete", name: string, program: string, args: string[]) {
     return this.section(async (s, avds) => {
       const avd = avds.find((a) => a.name === name);
-      const path = avd?.path ?? `/nonexistent-avd/${name}`;
+      // `create` writes `<avd home>/<name>.avd`; a path argument would put it where the
+      // package cannot check it.
+      if (operation === "create" && args.some((arg) => arg === "-p" || arg === "--path" || arg.startsWith("--path="))) {
+        fail("INVALID_ARGUMENT", "A guarded create places the AVD in the AVD home; a path argument is not supported");
+      }
+      const target = `${this.deps.avdHome.replace(/\/+$/, "")}/${name}.avd`;
+      const path = avd?.path ?? (operation === "create" ? target : `/nonexistent-avd/${name}`);
       if (avd) {
         await this.reconcile(s, avd.path);
         this.conflictCheck(s, avd.path);
@@ -1052,6 +1060,15 @@ export class LeaseEngine {
         if ((await s.see.adb()).some((entry) => entry.name === name) || (await s.see.ps()).some((entry) => Observation.avdArgs(entry.args).includes(name))) {
           fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
         }
+      }
+      if (operation === "create" && !avd) {
+        // The directory create will write must belong to no other AVD, record or emulator.
+        const user = avds.find((a) => a.path === target);
+        if (user) fail("INVALID_ARGUMENT", `${target} is the directory of ${user.name}`, { avd: user.name, path: target });
+        await this.reconcile(s, target);
+        this.conflictCheck(s, target);
+        if (s.of(target).records.length) fail("LEASE_RESERVED", `${target} has a record`, { path: target });
+        if (await s.see.isRunning(target, s.records)) fail("EMULATOR_ALREADY_RUNNING", `${target} is in use`);
       }
       const stored = avd ? s.of(avd.path).records[0] : undefined;
       const record = stored?.record;
@@ -1075,7 +1092,8 @@ export class LeaseEngine {
       // Reconcile the AVD files: an inconsistent result keeps the record for recover to report.
       // Members left in the group after hold's kills may still write: keep the record for
       // R4 and recover. Otherwise the writer is gone; consistent files remove the record.
-      if (sdk && !result.groupSurvivors && (await (this.deps.sdkFilesConsistent ?? (async () => true))(sdk))) s.remove(s.require(sdk.id));
+      // A missing exit report (the helper was killed, or a wait failed) proves nothing about the writer.
+      if (sdk && !result.groupSurvivors && result.exitReported !== false && (await (this.deps.sdkFilesConsistent ?? (async () => true))(sdk))) s.remove(s.require(sdk.id));
       if (result.timedOut) fail("LEASE_COMMAND_TIMEOUT", `${operation} ${name} reached its time limit and was terminated`, { recover: !!(sdk && s.find(sdk.id)) });
       return result;
     });

@@ -26,5 +26,5 @@ export function createLeaseEngine(options: { emulatorPath: string; helper?: stri
   const store = new LeaseStore(options.root ?? defaultLeaseRoot());
   const home = leaseAvdHome(env);
   const host = new NodeHost({ helper, store, endpoint: resolveEndpoint(env), emulatorPath: options.emulatorPath, avds: async () => discoverAvds(home) });
-  return new LeaseEngine({ host, store, containment: packagedContainmentAllowlist(), sdkFilesConsistent: async (record) => sdkFilesConsistent(record, home) });
+  return new LeaseEngine({ host, store, containment: packagedContainmentAllowlist(), avdHome: home, sdkFilesConsistent: async (record) => sdkFilesConsistent(record, home) });
 }
