@@ -28,6 +28,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
   const lease = checked(details.lease, LEASE_ID, "ID");
   const name = checked(details.avd ?? details.name, AVD_NAME, "NAME");
   const serial = checked(details.serial, SERIAL, "SERIAL");
+  const phone = checked(details.phone, PHONE_NAME, "SERIAL");
   const recover = `\`${cli} lease recover --avd ${name}\``;
   const release = `\`${cli} lease release --lease ${lease} --stop\``;
   const restart = `\`${cli} lease restart --lease ${lease}\``;
@@ -41,8 +42,8 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
       const stale = (details.holder as { staleReason?: unknown } | undefined)?.staleReason;
       if (has("phone")) {
         return stale
-          ? "This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise ask the user. Add --reclaim only after the holder or the user confirms that work has stopped."
-          : "Another task holds this phone. Add `--wait 15m`, or ask the user. Do not use its lease ID. Expiry alone does not free it.";
+          ? `This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise ask the user. Run \`${cli} lease acquire --phone ${phone} --reclaim --purpose P\` only after the holder or the user confirms that work has stopped.`
+          : `This phone is leased. If the lease is your own (\`${cli} lease status\` shows its worktree and purpose), keep using it: dhu-start takes its ID with --lease. If it is not, do not use its ID: wait with \`${cli} lease acquire --phone ${phone} --wait 15m --purpose P\`, or ask the user. Expiry alone does not free it.`;
       }
       return stale
         ? `This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise use another AVD. Only after the holder or the user confirms that work has stopped, run ${acquire(`--avd ${name} --reclaim `)}, or ${recover} if that AVD was deleted.`

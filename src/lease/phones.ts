@@ -206,6 +206,8 @@ export class PhoneLeases {
       const record = device.kind === "phone" ? this.recordOf(device.phone)?.record : undefined;
       if (record?.kind === "hold") this.refuseHeld(record);
       if (lease !== undefined) {
+        const emulator = this.store.read().records.find((r) => r.record.kind === "lease" && r.record.id === lease)?.record;
+        if (emulator && "serial" in emulator) fail("LEASE_WRONG_DEVICE", `Lease ${lease} holds ${emulator.avd}, not the device on ${serial}`, { lease, avd: emulator.avd, serial: emulator.serial });
         const held = this.live(lease);
         if (held.id !== record?.id) fail("LEASE_WRONG_DEVICE", `Lease ${lease} holds ${held.phone}, which is not on ${serial}`, { lease, phone: held.phone });
       } else if (device.kind === "phone") {

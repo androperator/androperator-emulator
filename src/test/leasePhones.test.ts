@@ -370,6 +370,23 @@ describe("the Desktop Head Unit", () => {
     await rejects(headUnit("emulator-5580", lease), "LEASE_WRONG_DEVICE");
   });
 
+  test("refuses an emulator's lease on a phone without calling that lease ended", async () => {
+    host.addAvd("Pixel");
+    host.addPhone(S22);
+    const { lease, serial } = await pkg.acquireLease(config, { avd: "Pixel", purpose: "test", owner });
+    const error = await rejects(headUnit(S22, lease), "LEASE_WRONG_DEVICE");
+    assert.deepEqual([error.details.avd, error.details.serial, error.details.phone], ["Pixel", serial, undefined]);
+    await rejects(headUnit(S22, "0123abcd"), "LEASE_NOT_FOUND");
+  });
+
+  test("tells a holder who forgot --lease how to use its own lease", async () => {
+    host.addPhone(S22);
+    await acquire();
+    const hint = pkg.errorHint({ code: "LEASE_HELD", ...(await rejects(headUnit(S22), "LEASE_HELD")) })!;
+    assert.match(hint, /If the lease is your own.*dhu-start.*--lease/s);
+    assert.doesNotMatch(hint, /^Another task holds/);
+  });
+
   test("runs unleased where leases are unsupported, and refuses a lease ID there", async () => {
     useUnleasedBackend();
     assert.equal(await headUnit(S22), true);
