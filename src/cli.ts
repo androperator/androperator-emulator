@@ -120,7 +120,7 @@ async function ordinary(config: ReturnType<typeof getDefaultRuntimeConfig>, comm
     case "dhu-status": return desktopHeadUnitStatus(config);
     case "dhu-install": return installDesktopHeadUnit(config);
     case "dhu-start": {
-      const held = values.lease === undefined ? undefined : leaseId(values.lease);
+      const held = values.lease === undefined ? undefined : leaseId(str("lease"));
       const controller = new AbortController();
       const stop = () => controller.abort();
       process.on("SIGTERM", stop);

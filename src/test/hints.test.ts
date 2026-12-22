@@ -17,6 +17,13 @@ const entry = { kind: "lease", id: HOLDER, file: "SENTINEL", action: "kept", cod
 const HINTED: Array<[string, string, Record<string, unknown>]> = [
   ["LEASE_HELD", "live", { avd: "Pixel", holder: holder(null), retryable: true }],
   ["LEASE_HELD", "stale", { avd: "Pixel", holder: holder("expired"), retryable: true }],
+  ["LEASE_HELD", "phone live", { phone: "R5", holder: holder(null), retryable: true }],
+  ["LEASE_HELD", "phone stale", { phone: "R5", holder: holder("expired"), retryable: true }],
+  ["LEASE_WRONG_DEVICE", "phone", { lease: L, phone: "R5" }],
+  ["PHONE_ON_HOLD", "", { phone: "R5", note: "SENTINEL", endedLease: HOLDER }],
+  ["PHONE_NOT_CONNECTED", "", { phone: "R5", unreadable: [] }],
+  ["PHONE_UNIDENTIFIED", "ambiguous", { phones: ["R5", "R6"] }],
+  ["PHONE_UNIDENTIFIED", "no serial", { transports: ["R5"] }],
   ["LEASE_HELD", "transient", { retryable: true }],
   ["LEASE_HELD", "recover", { records: [{ ...entry, code: "LEASE_HELD", state: "ready" }], files: [] }],
   ["LEASE_HELD", "recover too early", { records: [{ ...entry, code: "LEASE_HELD", state: "stopping" }], files: [] }],
@@ -76,6 +83,7 @@ const UNHINTED: Array<[string, Record<string, unknown>]> = [
 
 const SUCCESSES: Array<[string, unknown, { leased: boolean; leases: boolean }]> = [
   ["lease acquire", { lease: L, serial: "emulator-5554" }, { leased: false, leases: true }],
+  ["lease acquire", { lease: L, phone: "R5", serial: "192.168.1.5:5555" }, { leased: false, leases: true }],
   ["lease restart", { lease: L, serial: "emulator-5554" }, { leased: false, leases: true }],
   ["lease check", { lease: L, serial: "emulator-5554", expiresInSeconds: 120 }, { leased: false, leases: true }],
   ["start", { avdName: "Pixel", serial: "emulator-5554", started: true }, { leased: false, leases: true }],
@@ -117,11 +125,11 @@ describe("hints", () => {
 
   test("commands that can take or destroy another task's work are suggested only where listed", () => {
     const allowed: Record<string, string[]> = {
-      "--reclaim": ["LEASE_HELD stale", "LEASE_RUNNING_UNLEASED reclaiming"],
+      "--reclaim": ["LEASE_HELD stale", "LEASE_HELD phone stale", "LEASE_RUNNING_UNLEASED reclaiming"],
       "--take-running": ["LEASE_REBOOTED", "LEASE_RUNNING_UNLEASED reclaiming", "LEASE_RUNNING_UNLEASED running", "start true"],
       "--replace": ["ANDROID_AVD_ALREADY_EXISTS"],
       "lease recover": ["LEASE_HELD stale", "LEASE_RESERVED reserved", "LEASE_NOT_GONE own lease", "LEASE_NOT_GONE reclaiming", "LEASE_NOT_GONE create or delete", "LEASE_COMMAND_TIMEOUT record left", "LEASE_CONFLICTING_RECORDS", "EMULATOR_START_FAILED record left"],
-      "lease maintenance": [],
+      "lease maintenance": [], "lease hold --": [], unhold: [],
     };
     for (const [token, ids] of Object.entries(allowed)) {
       assert.deepEqual(all().filter(({ hint }) => hint!.includes(token)).map(({ id }) => id).sort(), [...ids].sort(), token);

@@ -212,7 +212,7 @@ not be read), operations fail with the existing
 | `LEASE_MAINTENANCE` | Maintenance is on. Existing holders can still check, renew and release. |
 | `LEASE_NO_MATCHING_AVD` | No AVD on this host meets the request. |
 | `LEASE_NONE_AVAILABLE` | Matching AVDs exist but none is free within `--wait`. |
-| `LEASE_HELD` | Another lease holds the AVD (`details.avd`). `details.holder` is `{lease, owner, purpose, expiresAt, expiresInSeconds, staleReason}`, with `staleReason` null for a live lease. (`details.lease` in other errors is the caller's own lease.) An expired lease still holds its AVD until it is released or reclaimed. |
+| `LEASE_HELD` | Another lease holds the AVD (`details.avd`) or phone (`details.phone`). `details.holder` is `{lease, owner, purpose, expiresAt, expiresInSeconds, staleReason}`, with `staleReason` null for a live lease. (`details.lease` in other errors is the caller's own lease.) An expired lease still holds its device until it is released or reclaimed. |
 | `LEASE_RUNNING_UNLEASED` | The AVD (`details.avd`) runs without a live lease; `--take-running` is needed. `details.reclaiming` is true when it still has a stale lease, so `--reclaim` is needed too. |
 | `LEASE_RESERVED` | An ordinary or SDK reservation blocks the AVD. |
 | `LEASE_CORRUPT_RECORD` | A corrupt record blocks the AVD; `details.file` names it. |

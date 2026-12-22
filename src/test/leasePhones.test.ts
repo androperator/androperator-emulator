@@ -55,7 +55,7 @@ describe("phone leases", () => {
     host.addPhone(S22, { serial: WIFI });
     const lease = await acquire({ phone: WIFI });
     assert.deepEqual([lease.phone, lease.serial, lease.transports, lease.model, lease.expiresInSeconds, lease.reclaimed], [S22, WIFI, [S22, WIFI], "SM-S901E", 3600, null]);
-    assert.equal((await rejects(acquire(), "LEASE_HELD")).details.lease, lease.lease);
+    assert.equal((await rejects(acquire(), "LEASE_HELD")).details.holder.lease, lease.lease);
     // The cable is pulled: the lease still holds the phone, on the name that works now.
     host.phones = host.phones.filter((p) => p.serial === WIFI);
     assert.equal((await pkg.checkLease(config, { lease: lease.lease })).serial, WIFI);
@@ -107,14 +107,14 @@ describe("phone leases", () => {
     await host.sleep(120_000);
     await rejects(pkg.checkLease(config, { lease: first.lease }), "LEASE_EXPIRED");
     assert.equal((await row())!.state, "stale");
-    assert.equal((await rejects(acquire(), "LEASE_HELD")).details.staleReason, "expired");
+    assert.equal((await rejects(acquire(), "LEASE_HELD")).details.holder.staleReason, "expired");
     const second = await acquire({ reclaim: true, owner: { ...owner, worktree: "/gone" } });
     assert.equal(second.reclaimed, first.lease);
     await rejects(pkg.renewLease(config, { lease: first.lease }), "LEASE_NOT_FOUND");
-    assert.equal((await rejects(acquire(), "LEASE_HELD")).details.staleReason, "owner worktree deleted");
+    assert.equal((await rejects(acquire(), "LEASE_HELD")).details.holder.staleReason, "owner worktree deleted");
     // Reclaim never takes a live lease.
     const third = await acquire({ reclaim: true });
-    assert.equal((await rejects(acquire({ reclaim: true }), "LEASE_HELD")).details.lease, third.lease);
+    assert.equal((await rejects(acquire({ reclaim: true }), "LEASE_HELD")).details.holder.lease, third.lease);
   });
 
   test("waiting takes the phone when it is released, without touching it meanwhile", async () => {
@@ -148,7 +148,7 @@ describe("phone leases", () => {
       if (++reads === 2) winner = (await acquire({ purpose: "second" })).lease;
       return shell(serial, command);
     };
-    assert.equal((await rejects(acquire(), "LEASE_HELD")).details.lease, winner);
+    assert.equal((await rejects(acquire(), "LEASE_HELD")).details.holder.lease, winner);
     assert.deepEqual([files().length, saved().purpose], [1, "second"]);
   });
 
@@ -183,7 +183,7 @@ describe("phone leases", () => {
       host.addPhone(S22, { serial: WIFI });
       const lease = await acquire();
       assert.deepEqual([lease.phone, lease.serial], [S22, WIFI]);
-      assert.equal((await rejects(acquire(), "LEASE_HELD")).details.lease, lease.lease);
+      assert.equal((await rejects(acquire(), "LEASE_HELD")).details.holder.lease, lease.lease);
       assert.equal((await pkg.holdPhone(config, { phone: S22 })).ended?.lease, lease.lease);
       // Named by a connection that does not answer, and found by no other: refused.
       usb.serial = "usb-other";
@@ -336,7 +336,7 @@ describe("the Desktop Head Unit", () => {
     assert.equal(await headUnit(S22), true);
     const { lease } = await acquire();
     const other = await acquire({ phone: "OTHER" });
-    assert.equal((await rejects(headUnit("10.0.0.5:5555"), "LEASE_HELD")).details.lease, lease);
+    assert.equal((await rejects(headUnit("10.0.0.5:5555"), "LEASE_HELD")).details.holder.lease, lease);
     assert.equal(await headUnit("10.0.0.5:5555", lease), true);
     await rejects(headUnit(S22, other.lease), "LEASE_WRONG_DEVICE");
     await pkg.holdPhone(config, { phone: S22 });

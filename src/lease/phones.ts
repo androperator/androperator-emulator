@@ -130,7 +130,7 @@ export class PhoneLeases {
   }
 
   private refuseHeld(hold: PhoneHoldRecord): never {
-    return fail("PHONE_ON_HOLD", `${hold.model ?? "Phone"} ${hold.phone} is on hold${hold.note ? `: ${hold.note}` : ""}; only its owner may end the hold`,
+    return fail("PHONE_ON_HOLD", `${hold.model ?? "Phone"} ${hold.phone} is on hold; only its owner may end the hold`,
       { phone: hold.phone, note: hold.note, since: hold.createdAt, endedLease: hold.endedLease });
   }
 
@@ -151,8 +151,8 @@ export class PhoneLeases {
     if (record.kind === "hold") this.refuseHeld(record);
     const stale = leaseStaleReason(this.host, record);
     if (stale !== null && reclaim) return { replaces: record.id };
-    const message = stale === null ? `${phone} is leased` : `${phone} has a stale lease (${stale}); use --reclaim`;
-    return { retry: { code: "LEASE_HELD", message, details: { phone, lease: record.id, ...(stale === null ? {} : { staleReason: stale }), retryable: true } } };
+    const message = stale === null ? `${phone} is leased` : `${phone} has a stale lease (${stale})`;
+    return { retry: { code: "LEASE_HELD", message, details: { phone, holder: this.holder(record), retryable: true } } };
   }
 
   async acquire(request: PhoneAcquireRequest) {
@@ -201,7 +201,8 @@ export class PhoneLeases {
       const record = device.kind === "phone" ? this.recordOf(device.phone)?.record : undefined;
       if (record?.kind === "hold") this.refuseHeld(record);
       if (lease !== undefined) {
-        if (this.live(lease).id !== record?.id) fail("LEASE_WRONG_DEVICE", `Lease ${lease} does not hold the phone on ${serial}`, { lease, serial });
+        const held = this.live(lease);
+        if (held.id !== record?.id) fail("LEASE_WRONG_DEVICE", `Lease ${lease} holds ${held.phone}, which is not on ${serial}`, { lease, phone: held.phone });
       } else if (device.kind === "phone") {
         const outcome = this.available(device.phone, false);
         if ("retry" in outcome) throw outcome.retry;
