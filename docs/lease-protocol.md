@@ -70,7 +70,7 @@ Data: `{root, endpoint, maintenance, avds: [...], orphans: [...]}`. Each AVD ent
 | `api` | integer or null |
 | `form` | `phone`, `fold`, `tablet`, `wear`, `tv`, `auto` |
 | `playStore` | boolean |
-| `serial` | string or null |
+| `serial` | string or null: where the AVD runs now; if ADB does not list it, the serial its live record holds, unless another emulator is there |
 | `state` | `free`, `leased`, `idle`, `stale`, `stopping`, `reserved`, `corrupt`, `unleased-running` |
 | `holder` | null, or `{lease, kind, recordState, owner, purpose, expiresAt, expiresInSeconds, staleReason, note, heldAs}`; `heldAs` is the AVD name the record is filed under (an alias of `name` or `name` itself); fields that do not apply to the record's kind are null |
 | `recordFiles` | string[]: every record file of the directory (more than one in a conflict) |

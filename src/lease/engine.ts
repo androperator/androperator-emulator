@@ -842,10 +842,14 @@ export class LeaseEngine {
         else if (r?.kind === "idle" && (await s.processMatches(r))) state = "idle";
         else if (r?.kind === "ordinary" || r?.kind === "sdk") state = "reserved";
         else state = (await s.see.isRunning(avd.path, s.records)) ? "unleased-running" : "free";
+        // A record's serial stands in only while the record describes the device (booting,
+        // offline, stopping) and ADB lists no other emulator there.
+        const describes = r && "serial" in r && state !== "free" && state !== "unleased-running";
+        const reserved = describes && !(await s.see.adb()).some((entry) => entry.serial === r.serial) ? r.serial : null;
         rows.push({
           name: avd.name, aliases: (byPath.get(avd.path) ?? []).filter((a) => a.name !== avd.name).map((a) => a.name),
           api: avd.api, form: avd.form, playStore: avd.playStore,
-          serial: (r && "serial" in r ? r.serial : listed[0]?.serial) ?? null,
+          serial: listed[0]?.serial ?? reserved,
           state, holder: stored ? holderOf(stored) : null, recordFiles: [...records.map((x) => x.file), ...corrupt.map((c) => c.file)],
         });
       }

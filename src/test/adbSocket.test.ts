@@ -28,7 +28,7 @@ test("every socket command fails at its total time limit even while the peer kee
     // Transport and shell accepted, then a shell packet that never completes.
     ["OKAYOKAY", (port: number) => adbShell(port, "emulator-5554", "true", 300)],
     // A console banner line that never ends.
-    ["", (port: number) => consoleAvdName(port, 300, "")],
+    ["", (port: number) => consoleAvdName(port, 300, () => "")],
   ] as const) {
     const { server, port, sockets } = await trickler(prefix);
     try {
@@ -61,7 +61,7 @@ test("an AVD whose name starts like a console status line is read whole", async 
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
-      assert.equal(await consoleAvdName((server.address() as { port: number }).port, 2_000, "token"), name);
+      assert.equal(await consoleAvdName((server.address() as { port: number }).port, 2_000, () => "token"), name);
     } finally {
       server.close();
     }

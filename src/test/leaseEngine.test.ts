@@ -190,6 +190,34 @@ describe("acquire", () => {
     assert.equal(listed.length, 2);
   });
 
+  test("status shows the serial an AVD runs on now, not one its record remembers", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("Tab");
+    const serials = async () => Object.fromEntries((await engine.status()).avds.map((row) => [row.name, [row.state, row.serial]]));
+    const lease = await acquire({ avd: "Pixel" });
+    assert.deepEqual(await serials(), { Pixel: ["leased", "emulator-5554"], Tab: ["free", null] });
+    // A lease keeps showing its serial while ADB does not list the emulator.
+    host.emulator("emulator-5554")!.listed = false;
+    assert.deepEqual((await serials()).Pixel, ["leased", "emulator-5554"]);
+    host.emulator("emulator-5554")!.listed = true;
+    await engine.release({ lease: lease.lease });
+    assert.deepEqual((await serials()).Pixel, ["idle", "emulator-5554"]);
+    host.stopEmulator(host.emulator("emulator-5554")!);
+    assert.deepEqual((await serials()).Pixel, ["free", null]);
+    host.runEmulator("Tab", 5554);
+    host.runEmulator("Pixel", 5556);
+    assert.deepEqual(await serials(), { Pixel: ["unleased-running", "emulator-5556"], Tab: ["unleased-running", "emulator-5554"] });
+  });
+
+  test("status does not show a lease's serial that another AVD runs on", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("Tab");
+    await acquire({ avd: "Pixel" });
+    host.stopEmulator(host.emulator("emulator-5554")!);
+    host.runEmulator("Tab", 5554);
+    assert.deepEqual((await engine.status()).avds.map((row) => [row.name, row.serial]), [["Pixel", null], ["Tab", "emulator-5554"]]);
+  });
+
   test("a corrupt record with no AVD is listed by status and named by the refusal", async () => {
     const file = join(root, "leases", "Newbie.json");
     writeFileSync(file, "{");
