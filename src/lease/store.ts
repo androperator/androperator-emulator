@@ -1,12 +1,12 @@
 // The lease root: records, maintenance switch and launch logs (docs/lease-states.md,
 // "Terms" and "Records"). Every function here runs inside a fleet-lock section.
-import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync, chmodSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync, chmodSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { userInfo } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { fail } from "./errors.js";
-import { parseRecord, type CorruptRecord, type LeaseFileRecord } from "./records.js";
+import { parsePhoneRecord, parseRecord, PHONE_SERIAL, type CorruptRecord, type LeaseFileRecord, type PhoneRecord } from "./records.js";
 
 export function defaultLeaseRoot(): string {
   // getpwuid, never $HOME: every tool on the account must agree on one root.
@@ -36,6 +36,11 @@ export interface StoredRecord {
   record: LeaseFileRecord;
 }
 
+export interface StoredPhone {
+  file: string;
+  record: PhoneRecord;
+}
+
 export interface Fleet {
   records: StoredRecord[];
   corrupt: CorruptRecord[];
@@ -46,12 +51,14 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 export class LeaseStore {
   readonly root: string;
   readonly leases: string;
+  readonly phones: string;
   readonly logs: string;
   readonly lockFile: string;
 
   constructor(root: string) {
     this.root = root;
     this.leases = join(root, "leases");
+    this.phones = join(root, "phones");
     this.logs = join(root, "logs");
     this.lockFile = join(root, "fleet.lock");
   }
@@ -59,7 +66,7 @@ export class LeaseStore {
   /** Creates the root with private modes. Safe to call before taking the lock. */
   ensure(): void {
     try {
-      for (const dir of [this.root, this.leases, this.logs]) {
+      for (const dir of [this.root, this.leases, this.phones, this.logs]) {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         chmodSync(dir, 0o700);
       }
@@ -83,26 +90,30 @@ export class LeaseStore {
     return join(this.leases, `${name}.json`);
   }
 
-  /** Every record. An unreadable directory is an error, never an empty fleet. */
-  read(): Fleet {
+  /** The record files of `dir`. An unreadable directory is an error, never an empty one. */
+  private files(dir: string): Array<{ name: string; file: string; text: string }> {
     let entries: string[];
     try {
-      entries = readdirSync(this.leases);
+      entries = readdirSync(dir);
     } catch (error) {
-      fail("LEASE_STORE_ERROR", `Cannot read ${this.leases}: ${(error as Error).message}`, { root: this.root });
+      fail("LEASE_STORE_ERROR", `Cannot read ${dir}: ${(error as Error).message}`, { root: this.root });
     }
-    const fleet: Fleet = { records: [], corrupt: [] };
-    for (const entry of entries.sort()) {
-      if (!entry.endsWith(".json") || entry.startsWith(".")) continue;
-      const name = entry.slice(0, -".json".length);
-      const file = join(this.leases, entry);
-      let text: string;
+    return entries.sort().flatMap((entry) => {
+      if (!entry.endsWith(".json") || entry.startsWith(".")) return [];
+      const file = join(dir, entry);
       try {
-        text = readFileSync(file, "utf8");
+        return [{ name: entry.slice(0, -".json".length), file, text: readFileSync(file, "utf8") }];
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-        fail("LEASE_STORE_ERROR", `Cannot read ${file}: ${(error as Error).message}`, { file });
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+        return fail("LEASE_STORE_ERROR", `Cannot read ${file}: ${(error as Error).message}`, { file });
       }
+    });
+  }
+
+  /** Every AVD record. */
+  read(): Fleet {
+    const fleet: Fleet = { records: [], corrupt: [] };
+    for (const { name, file, text } of this.files(this.leases)) {
       const parsed = NAME.test(name) ? parseRecord(text, name, file) : { kind: "corrupt" as const, file, name, reason: "invalid file name" };
       if (parsed.kind === "corrupt") fleet.corrupt.push(parsed);
       else fleet.records.push({ file, name, record: parsed });
@@ -110,7 +121,37 @@ export class LeaseStore {
     return fleet;
   }
 
-  /** Atomic replace: temporary file in leases/, fsync, rename, fsync the directory. */
+  /** Every phone record. Files are replaced atomically, so reading without the lock sees
+   *  each one whole, though it may already be out of date. */
+  readPhones(): { records: StoredPhone[]; corrupt: CorruptRecord[] } {
+    const phones: { records: StoredPhone[]; corrupt: CorruptRecord[] } = { records: [], corrupt: [] };
+    if (!existsSync(this.phones)) return phones; // ensure() creates it with the first lock section
+    for (const { name, file, text } of this.files(this.phones)) {
+      const parsed = parsePhoneRecord(text, name, file);
+      if (parsed.kind === "corrupt") phones.corrupt.push(parsed);
+      else phones.records.push({ file, record: parsed });
+    }
+    return phones;
+  }
+
+  writePhone(record: PhoneRecord): void {
+    const file = this.phoneFile(record.phone);
+    // APFS ignores case: another phone's file must not be replaced through its name.
+    const other = this.files(this.phones).find((f) => f.name !== record.phone && f.name.toLowerCase() === record.phone.toLowerCase());
+    if (other) fail("PHONE_UNIDENTIFIED", `${record.phone} differs only in letter case from the recorded phone ${other.name}`, { phone: record.phone, file: other.file });
+    const text = `${JSON.stringify(record, null, 2)}\n`;
+    const checked = parsePhoneRecord(text, record.phone, file);
+    if (checked.kind === "corrupt") fail("LEASE_STORE_ERROR", `Refusing to write an invalid record for ${record.phone}: ${checked.reason}`, { file, reason: checked.reason });
+    this.replace(this.phones, file, text);
+  }
+
+  removePhone(phone: string): void { this.remove(this.phoneFile(phone)); }
+
+  private phoneFile(phone: string): string {
+    if (!PHONE_SERIAL.test(phone)) fail("LEASE_STORE_ERROR", `Invalid hardware serial for a record: ${phone}`);
+    return join(this.phones, `${phone}.json`);
+  }
+
   write(record: LeaseFileRecord): string {
     // On APFS a file whose name differs only in case is the same file, and a rename onto
     // it keeps the existing name: name the file as it already exists. Callers find such a
@@ -123,7 +164,13 @@ export class LeaseStore {
     // Never write what read() would call corrupt: such a record blocks its AVD until deleted by hand.
     const checked = parseRecord(text, record.avd, file);
     if (checked.kind === "corrupt") fail("LEASE_STORE_ERROR", `Refusing to write an invalid record for ${record.avd}: ${checked.reason}`, { file, reason: checked.reason });
-    const temporary = join(this.leases, `.${record.avd}.${randomBytes(4).toString("hex")}.tmp`);
+    this.replace(this.leases, file, text);
+    return file;
+  }
+
+  /** Atomic replace: temporary file in `dir`, fsync, rename, fsync the directory. */
+  private replace(dir: string, file: string, text: string): void {
+    const temporary = join(dir, `.${basename(file, ".json")}.${randomBytes(4).toString("hex")}.tmp`);
     try {
       const fd = openSync(temporary, "wx", 0o600);
       try {
@@ -133,18 +180,17 @@ export class LeaseStore {
         closeSync(fd);
       }
       renameSync(temporary, file);
-      this.syncDirectory();
+      this.syncDirectory(dir);
     } catch (error) {
       rmSync(temporary, { force: true });
       fail("LEASE_STORE_ERROR", `Cannot write ${file}: ${(error as Error).message}`, { file });
     }
-    return file;
   }
 
   remove(file: string): void {
     try {
       rmSync(file, { force: true });
-      this.syncDirectory();
+      this.syncDirectory(dirname(file));
     } catch (error) {
       fail("LEASE_STORE_ERROR", `Cannot remove ${file}: ${(error as Error).message}`, { file });
     }
@@ -171,7 +217,7 @@ export class LeaseStore {
     }
   }
 
-  private syncDirectory(dir = this.leases): void {
+  private syncDirectory(dir: string): void {
     const fd = openSync(dir, "r");
     try { fsyncSync(fd); } finally { closeSync(fd); }
   }

@@ -30,12 +30,17 @@ test("the packaged backend works inside a consumer's node --test run", () => {
 test("malformed lease and guarded commands are usage errors", () => {
   for (const args of [
     ["lease"], ["lease", "bogus"], ["lease", "status", "extra"], ["lease", "status", "--stop"],
-    ["lease", "check"], ["lease", "check", "--lease", "XYZ"], ["lease", "check", "--lease", "0123abcd", "--serial", "pixel"],
+    ["lease", "check"], ["lease", "check", "--lease", "XYZ"], ["lease", "check", "--lease", "0123abcd", "--serial", " "],
     ["lease", "check", "--lease", "0123abcd", "--avd", ""],
     ["lease", "acquire"], ["lease", "acquire", "--purpose", " "],
     ["lease", "acquire", "--purpose", "p", "--avd", "A", "--api", "35"],
     ["lease", "acquire", "--purpose", "p", "--take-running"], ["lease", "acquire", "--purpose", "p", "--reclaim"],
     ["lease", "acquire", "--purpose", "p", "--avd", "A", "--avd", "B"],
+    ["lease", "acquire", "--phone", "R5"], ["lease", "acquire", "--purpose", "p", "--phone", " "],
+    ["lease", "acquire", "--purpose", "p", "--phone", "R5", "--avd", "A"], ["lease", "acquire", "--purpose", "p", "--phone", "R5", "--take-running"],
+    ["lease", "acquire", "--purpose", "p", "--phone", "R5", "--boot-timeout", "5m"], ["lease", "status", "--phone", "R5"],
+    ["lease", "hold"], ["lease", "hold", "--phone", "R5", "--note", ""], ["lease", "hold", "--phone", "R5", "--purpose", "p"],
+    ["dhu-start", "R5", "--lease", "nope"], ["lease", "unhold"], ["lease", "unhold", "--phone", "R5", "--note", "n"],
     ["lease", "acquire", "--purpose", "p", "--port", "5555"], ["lease", "acquire", "--purpose", "p", "--port", "5586"],
     ["lease", "acquire", "--purpose", "p", "--api", "0"], ["lease", "acquire", "--purpose", "p", "--form", "watch"],
     ["lease", "acquire", "--purpose", "p", "--ttl", "5x"], ["lease", "acquire", "--purpose", "p", "--ttl", "99999999999h"],

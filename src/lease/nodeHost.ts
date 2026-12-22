@@ -250,7 +250,7 @@ export class NodeHost implements LeaseHost {
 
   adbDevices(): Promise<AdbDevice[]> { return adbDevices(this.endpoint.port); }
   avdName(serial: string): Promise<string> { return consoleAvdName(Number(serial.replace("emulator-", ""))); }
-  shell(serial: string, command: string): Promise<ShellResult> { return adbShell(this.endpoint.port, serial, command); }
+  shell(serial: string, command: string, timeoutMs?: number): Promise<ShellResult> { return adbShell(this.endpoint.port, serial, command, timeoutMs); }
 
   async ps(): Promise<PsEntry[]> {
     const { stdout } = await run("/bin/ps", ["-axww", "-o", "pid=,pgid=,stat=,args="], { maxBuffer: 16 * 1024 * 1024 });

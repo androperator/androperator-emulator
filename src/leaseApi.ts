@@ -12,9 +12,11 @@ import { leaseBackend } from "./lease/backend.js";
 import { managedOptions, ORDINARY_MODE_OPTIONS, validateCallerOptions, validateDeviceSetting, type AcquireRequest, type LeaseEngine } from "./lease/engine.js";
 import { fail, isFailure, type LeaseFailure } from "./lease/errors.js";
 import { connect, defaultOwner, ensureAdbServer, guard, readBootId } from "./lease/guard.js";
+import type { PhoneAcquireRequest } from "./lease/phones.js";
 
 export type StartMode = keyof typeof ORDINARY_MODE_OPTIONS;
 export type LeaseAcquireRequest = AcquireRequest;
+export type PhoneLeaseAcquireRequest = PhoneAcquireRequest;
 
 /** Opaque: pass it back to `pinTarget` unchanged. */
 export interface EmulatorHandle { readonly __emulatorHandle: unique symbol }
@@ -56,12 +58,29 @@ export async function acquireLease(config: RuntimeConfig, request: LeaseAcquireR
   return (await leased(config)).acquire({ ...request, owner: defaultOwner(request.owner) });
 }
 
+/** Leases a phone the caller names; `phone` is its hardware serial or any `adb devices` name. */
+export async function acquirePhoneLease(config: RuntimeConfig, request: PhoneLeaseAcquireRequest) {
+  return (await leased(config)).phones.acquire({ ...request, owner: defaultOwner(request.owner) });
+}
+
+/** Keeps leases off a phone until `unholdPhone`, ending the current one (`ended`) at once. */
+export async function holdPhone(config: RuntimeConfig, request: { phone: string; note?: string }) {
+  return (await leased(config)).phones.hold(request);
+}
+
+export async function unholdPhone(config: RuntimeConfig, request: { phone: string }) {
+  return (await leased(config)).phones.unhold(request);
+}
+
+/** `check`, `renew` and `release` take the ID of an emulator lease or a phone lease. */
 export async function checkLease(config: RuntimeConfig, request: { lease: string; serial?: string; avds?: string[] }) {
-  return (await leased(config)).check(request);
+  const engine = await leased(config);
+  return engine.phones.knows(request.lease) ? engine.phones.check(request) : engine.check(request);
 }
 
 export async function renewLease(config: RuntimeConfig, request: { lease: string; ttlSeconds?: number }) {
-  return guard(config, { leaseOnly: true })!.engine.renew(request);
+  const { engine } = guard(config, { leaseOnly: true })!;
+  return engine.phones.knows(request.lease) ? engine.phones.renew(request) : engine.renew(request);
 }
 
 export async function restartLease(config: RuntimeConfig, request: { lease: string; window?: boolean; audio?: boolean; bootTimeoutSeconds?: number; options?: string[] }) {
@@ -69,7 +88,10 @@ export async function restartLease(config: RuntimeConfig, request: { lease: stri
 }
 
 export async function releaseLease(config: RuntimeConfig, request: { lease: string; stop?: boolean }) {
-  return (await leased(config)).release({ lease: request.lease, stop: request.stop });
+  const { engine, endpoint } = guard(config, { leaseOnly: true })!;
+  if (engine.phones.knows(request.lease)) return engine.phones.release(request); // needs no ADB
+  await ensureAdbServer(config, endpoint);
+  return engine.release({ lease: request.lease, stop: request.stop });
 }
 
 export async function recoverLease(config: RuntimeConfig, request: { avd: string }) {

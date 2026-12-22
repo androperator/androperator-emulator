@@ -4,7 +4,7 @@ import { nameKey } from "./names.js";
 import { fail, isFailure } from "./errors.js";
 import type { LeaseHost, LockSection } from "./host.js";
 import { Observation } from "./observe.js";
-import { portOfSerial, sameIdentity, withState, type Launch, type LeaseFileRecord, type ProcessIdentity, type Session } from "./records.js";
+import { portOfSerial, sameIdentity, withState, type Launch, type LeaseFileRecord, type Owner, type ProcessIdentity, type Session } from "./records.js";
 import type { LeaseStore, StoredRecord, Fleet } from "./store.js";
 import type { ContainmentAllowlist } from "./containment.js";
 
@@ -21,6 +21,13 @@ export const iso = (ms: number) => new Date(ms).toISOString();
 export function noKill(error: unknown): false {
   if (!isFailure(error, "ADB_QUERY_FAILED")) throw error;
   return false;
+}
+
+/** Why a lease on any device may be reclaimed, or null while its owner still holds it. */
+export function leaseStaleReason(host: LeaseHost, lease: { owner: Owner; expiresAt: string }): string | null {
+  if (Date.parse(lease.expiresAt) <= host.now()) return "expired";
+  if (lease.owner.host === host.thisHost() && lease.owner.worktree && !host.pathExists(lease.owner.worktree)) return "owner worktree deleted";
+  return null;
 }
 
 export class Section {
@@ -256,9 +263,7 @@ export class Section {
     const now = this.host.now();
     if (record.state === "failed") return "failed";
     if (record.state === "stopping") return now - Date.parse(record.stoppingSince) > STUCK_STOPPING_MS ? "stuck stopping" : null;
-    if (Date.parse(record.expiresAt) <= now) return "expired";
-    if (record.owner.host === this.host.thisHost() && record.owner.worktree && !this.host.pathExists(record.owner.worktree)) return "owner worktree deleted";
-    return null;
+    return leaseStaleReason(this.host, record);
   }
 
   async reconcile(path: string, sdkFilesConsistent: (record: Extract<LeaseFileRecord, { kind: "sdk" }>) => Promise<boolean>): Promise<void> {

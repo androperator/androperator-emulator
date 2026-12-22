@@ -94,7 +94,7 @@ export interface LeaseHost {
   /** Throws on ADB failure; never returns an empty list for a failed query. */
   adbDevices(): Promise<AdbDevice[]>;
   avdName(serial: string): Promise<string>;
-  shell(serial: string, command: string): Promise<ShellResult>;
+  shell(serial: string, command: string, timeoutMs?: number): Promise<ShellResult>;
 
   /** Throws on failure. */
   ps(): Promise<PsEntry[]>;

@@ -32,6 +32,18 @@ export interface FakeEmulator {
   consoleDead?: boolean;
 }
 
+/** One ADB transport of a physical device (or of an emulator attached over TCP). */
+export interface FakePhone {
+  serial: string;
+  hardware: string;
+  model: string;
+  bootId: string;
+  state: string;
+  qemu: string;
+  /** Shell commands on this transport fail. */
+  hung: boolean;
+}
+
 export interface LaunchScript {
   execFails?: boolean;
   /** Clock ms after launch at which ADB lists the emulator; null never. */
@@ -50,6 +62,9 @@ export class FakeLeaseHost implements LeaseHost {
   boot = "HOST-BOOT-1";
   avdList: AvdInfo[] = [];
   emulators: FakeEmulator[] = [];
+  phones: FakePhone[] = [];
+  /** Every command sent to a phone. */
+  phoneCommands: string[] = [];
   processes: FakeProcess[] = [];
   /** Programs that register with ADB as `emulator-<port>` but serve no emulator console. */
   simulators: Array<{ serial: string; process: FakeProcess }> = [];
@@ -139,6 +154,12 @@ export class FakeLeaseHost implements LeaseHost {
     const avd: AvdInfo = { name, path: `/avds/${name}.avd`, api: 35, form: "phone", playStore: false, ...extra };
     this.avdList.push(avd);
     return avd;
+  }
+
+  addPhone(hardware: string, extra: Partial<FakePhone> = {}): FakePhone {
+    const phone: FakePhone = { serial: hardware, hardware, model: "SM-S901E", bootId: `boot-${hardware}`, state: "device", qemu: "0", hung: false, ...extra };
+    this.phones.push(phone);
+    return phone;
   }
 
   spawnProcess(args: string, path: string, pgid?: number): FakeProcess {
@@ -235,7 +256,8 @@ export class FakeLeaseHost implements LeaseHost {
   async adbDevices(): Promise<AdbDevice[]> {
     if (this.adbFails) throw new Error("adb server unavailable");
     return [...this.emulators.filter((e) => e.listed).map((e) => ({ serial: e.serial, state: e.offline ? "offline" : "device" })),
-      ...this.simulators.map(({ serial }) => ({ serial, state: "device" }))];
+      ...this.simulators.map(({ serial }) => ({ serial, state: "device" })),
+      ...this.phones.map(({ serial, state }) => ({ serial, state }))];
   }
 
   async avdName(serial: string): Promise<string> {
@@ -245,6 +267,20 @@ export class FakeLeaseHost implements LeaseHost {
   }
 
   async shell(serial: string, command: string): Promise<ShellResult> {
+    const phone = this.phones.find((p) => p.serial === serial);
+    if (phone) {
+      if (this.locked) throw new Error("a phone was contacted while the fleet lock was held");
+      this.phoneCommands.push(command);
+      if (phone.hung) throw new Error("timed out");
+      const values: Record<string, string> = { "ro.serialno": phone.hardware, "ro.product.model": phone.model, "ro.kernel.qemu": phone.qemu, "ro.boot.qemu": "" };
+      const stdout = command.split("; ").map((part) => {
+        if (part === "cat /proc/sys/kernel/random/boot_id") return phone.bootId;
+        const property = /^getprop (\S+)$/.exec(part);
+        if (!property || !(property[1] in values)) throw new Error(`unscripted phone command: ${part}`);
+        return values[property[1]];
+      }).join("\n");
+      return { stdout: `${stdout}\n`, stderr: "", exitCode: 0 };
+    }
     const emulator = this.emulator(serial);
     if (this.shellSystemError) throw Object.assign(new Error(`connect ${this.shellSystemError}`), { code: this.shellSystemError });
     if (!emulator?.listed || !emulator.guestOk || emulator.offline) throw new Error("device offline");

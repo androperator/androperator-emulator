@@ -4,7 +4,7 @@ import { parseArgs } from "node:util";
 import { getDefaultRuntimeConfig, listRunningEmulators, listConfiguredAvds, inspectConfiguredAvd,
   createAvd, deleteAvd, waitForBootCompletion, ensureSystemImageInstalled, setAvdDataPartitionSize,
   listHardwareProfiles, listSystemImages, desktopHeadUnitStatus, installDesktopHeadUnit, runDesktopHeadUnit,
-  leaseSupport, leaseStatus, acquireLease, checkLease, renewLease, restartLease, releaseLease, recoverLease,
+  leaseSupport, leaseStatus, acquireLease, acquirePhoneLease, holdPhone, unholdPhone, checkLease, renewLease, restartLease, releaseLease, recoverLease,
   setLeaseMaintenance, leaseMaintenanceStatus, startEmulator, stopEmulator, type StartMode } from "./index.js";
 import { CLI_NAME, commands, leaseCommands } from "./commands.js";
 import { errorHint, resultHint } from "./hints.js";
@@ -70,7 +70,7 @@ async function main(): Promise<Outcome> {
     playstore: { type: "boolean" }, port: { type: "string" }, ttl: { type: "string" }, wait: { type: "string" },
     "boot-timeout": { type: "string" }, window: { type: "boolean" }, audio: { type: "boolean" },
     "take-running": { type: "boolean" }, reclaim: { type: "boolean" }, owner: { type: "string" },
-    worktree: { type: "string" }, "owner-host": { type: "string" }, stop: { type: "boolean" }, "require-empty": { type: "boolean" },
+    phone: { type: "string" }, note: { type: "string" }, worktree: { type: "string" }, "owner-host": { type: "string" }, stop: { type: "boolean" }, "require-empty": { type: "boolean" },
   } });
   if (values.output !== undefined && values.output !== "json") usage("--output supports json; for example --output json list");
   if (values.version) {
@@ -106,7 +106,7 @@ async function ordinary(config: ReturnType<typeof getDefaultRuntimeConfig>, comm
     images: ["installed"],
     create: ["image", "profile", "storage-size", "replace", "accept-licenses"],
     download: ["accept-licenses"], start: ["mode", "headless", "lease"], stop: ["serial", "device", "lease"],
-    wait: ["timeout-ms"], storage: ["storage-size"],
+    wait: ["timeout-ms"], "dhu-start": ["lease"], storage: ["storage-size"],
   };
   for (const flag of Object.keys(values)) {
     if (!["json", "output", ...(allowed[command] ?? [])].includes(flag)) usage(`--${flag} is not valid for ${command}; use ${commands[command as keyof typeof commands]}`);
@@ -120,11 +120,12 @@ async function ordinary(config: ReturnType<typeof getDefaultRuntimeConfig>, comm
     case "dhu-status": return desktopHeadUnitStatus(config);
     case "dhu-install": return installDesktopHeadUnit(config);
     case "dhu-start": {
+      const held = values.lease === undefined ? undefined : leaseId(str("lease"));
       const controller = new AbortController();
       const stop = () => controller.abort();
       process.on("SIGTERM", stop);
       process.on("SIGINT", stop);
-      try { return await runDesktopHeadUnit(config, target, controller.signal); }
+      try { return await runDesktopHeadUnit(config, target, controller.signal, { lease: held }); }
       finally { process.removeListener("SIGTERM", stop); process.removeListener("SIGINT", stop); }
     }
     case "profiles": return { profiles: await listHardwareProfiles(config) };
@@ -172,16 +173,16 @@ async function lease(config: ReturnType<typeof getDefaultRuntimeConfig>, sub: st
   if (sub === undefined || !Object.hasOwn(leaseCommands, sub)) usage(`Unknown or missing lease command: ${sub ?? ""}; use one of ${Object.keys(leaseCommands).join(", ")}`);
   const shape = leaseCommands[sub as keyof typeof leaseCommands];
   const allowed: Record<string, string[]> = {
-    status: [], acquire: ["purpose", "avd", "api", "form", "playstore", "port", "ttl", "wait", "boot-timeout", "window", "audio", "take-running", "reclaim", "owner", "worktree", "owner-host"],
+    status: [], acquire: ["purpose", "avd", "api", "form", "playstore", "port", "ttl", "wait", "boot-timeout", "window", "audio", "take-running", "reclaim", "owner", "worktree", "owner-host", "phone"],
     check: ["lease", "serial", "device", "avd"], renew: ["lease", "ttl"], restart: ["lease", "window", "audio", "boot-timeout"],
-    release: ["lease", "stop"], recover: ["avd"], maintenance: ["require-empty"],
+    release: ["lease", "stop"], recover: ["avd"], hold: ["phone", "note"], unhold: ["phone"], maintenance: ["require-empty"],
   };
-  if (sub === "acquire" && values.device !== undefined) usage("lease acquire takes --avd NAME for an emulator, not --device");
+  if (sub === "acquire" && values.device !== undefined) usage("lease acquire takes --avd NAME for an emulator or --phone SERIAL for a phone, not --device");
   for (const flag of Object.keys(values)) {
     if (!["json", "output", ...allowed[sub]].includes(flag)) usage(`--${flag} is not valid for lease ${sub}; use ${shape}`);
   }
   const byLease = ["check", "renew", "restart", "release"].includes(sub);
-  if (sub === "acquire" && rest.length) usage("lease acquire takes no positional argument: name an AVD with --avd NAME, and say what the task will do with --purpose P");
+  if (sub === "acquire" && rest.length) usage("lease acquire takes no positional argument: name an AVD with --avd NAME or a phone with --phone SERIAL, and say what the task will do with --purpose P");
   if (byLease ? rest.length > 1 : rest.length !== (sub === "maintenance" ? 1 : 0)) usage(`Use ${shape}`);
   const avds = values.avd as string[] | undefined;
   const oneAvd = (): string | undefined => {
@@ -192,14 +193,26 @@ async function lease(config: ReturnType<typeof getDefaultRuntimeConfig>, sub: st
   const str = (flag: string) => values[flag] as string | undefined;
   // The lease ID may also be given as the one positional argument.
   const own = () => leaseId(same("The lease ID", rest[0], str("lease")));
+  const nonblank = (flag: string): string => {
+    const value = str(flag);
+    if (value === undefined || !value.trim()) usage(`--${flag} requires a nonblank value; use ${shape}`);
+    return value;
+  };
   switch (sub) {
     case "status": return leaseStatus(config);
     case "acquire": {
       const purpose = str("purpose");
       if (purpose === undefined || !purpose.trim()) usage("--purpose is required: say what this task will do, for example --purpose \"checkout tests\"");
+      const common = { purpose, ttlSeconds: duration("ttl", str("ttl")), waitSeconds: duration("wait", str("wait")), reclaim: !!values.reclaim,
+        owner: { label: str("owner"), worktree: str("worktree"), host: str("owner-host") } };
+      if (values.phone !== undefined) {
+        const emulatorOnly = ["avd", "api", "form", "playstore", "port", "boot-timeout", "window", "audio", "take-running"].find((flag) => values[flag] !== undefined);
+        if (emulatorOnly) usage(`--${emulatorOnly} does not apply to --phone`);
+        return acquirePhoneLease(config, { ...common, phone: nonblank("phone") });
+      }
       const avd = oneAvd();
       if (avd !== undefined && (values.api !== undefined || values.form !== undefined || values.playstore)) usage("--avd cannot be combined with --api, --form or --playstore");
-      if ((values["take-running"] || values.reclaim) && avd === undefined) usage("--take-running and --reclaim require --avd");
+      if ((values["take-running"] || values.reclaim) && avd === undefined) usage("--take-running requires --avd, and --reclaim requires --avd or --phone");
       let api: number | undefined;
       if (values.api !== undefined) {
         if (!/^[1-9]\d{0,2}$/.test(str("api")!)) usage("--api takes an API level, for example 35");
@@ -212,17 +225,17 @@ async function lease(config: ReturnType<typeof getDefaultRuntimeConfig>, sub: st
         if (!/^\d+$/.test(str("port")!) || port < 5554 || port > 5584 || port % 2 !== 0) usage("--port takes an even console port from 5554 to 5584");
       }
       return acquireLease(config, {
-        purpose, avd, api, form: values.form as typeof FORMS[number] | undefined, playStore: values.playstore ? true : undefined, port,
-        ttlSeconds: duration("ttl", str("ttl")), waitSeconds: duration("wait", str("wait")), bootTimeoutSeconds: duration("boot-timeout", str("boot-timeout")),
-        window: !!values.window, audio: !!values.audio, takeRunning: !!values["take-running"], reclaim: !!values.reclaim,
-        owner: { label: str("owner"), worktree: str("worktree"), host: str("owner-host") },
+        ...common, avd, api, form: values.form as typeof FORMS[number] | undefined, playStore: values.playstore ? true : undefined, port,
+        bootTimeoutSeconds: duration("boot-timeout", str("boot-timeout")),
+        window: !!values.window, audio: !!values.audio, takeRunning: !!values["take-running"],
       });
     }
     case "check":
       if (avds?.some((name) => !name.trim())) usage("--avd requires a nonblank AVD name");
       {
         const wanted = same("The serial", str("serial"), str("device"));
-        return checkLease(config, { lease: own(), serial: wanted === undefined ? undefined : serial(wanted), avds });
+        if (wanted !== undefined && !wanted.trim()) usage("--serial requires a nonblank value");
+        return checkLease(config, { lease: own(), serial: wanted === undefined ? undefined : wanted, avds });
       }
     case "renew": return renewLease(config, { lease: own(), ttlSeconds: duration("ttl", str("ttl")) });
     case "restart":
@@ -233,6 +246,8 @@ async function lease(config: ReturnType<typeof getDefaultRuntimeConfig>, sub: st
       if (avd === undefined) usage("--avd NAME is required");
       return recoverLease(config, { avd });
     }
+    case "hold": return holdPhone(config, { phone: nonblank("phone"), note: values.note === undefined ? undefined : nonblank("note") });
+    case "unhold": return unholdPhone(config, { phone: nonblank("phone") });
     case "maintenance": {
       const action = rest[0];
       if (!["on", "off", "status"].includes(action)) usage(`Use ${shape}`);

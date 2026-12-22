@@ -9,6 +9,8 @@ type Details = Record<string, unknown>;
 
 const LEASE_ID = /^[0-9a-f]{8}$/;
 const SERIAL = /^emulator-\d+$/;
+/** Any name ADB shows for a phone: a hardware serial, an address or an mDNS name. */
+const PHONE_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const AVD_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
 const checked = (value: unknown, pattern: RegExp, placeholder: string): string =>
@@ -26,6 +28,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
   const lease = checked(details.lease, LEASE_ID, "ID");
   const name = checked(details.avd ?? details.name, AVD_NAME, "NAME");
   const serial = checked(details.serial, SERIAL, "SERIAL");
+  const phone = checked(details.phone, PHONE_NAME, "SERIAL");
   const recover = `\`${cli} lease recover --avd ${name}\``;
   const release = `\`${cli} lease release --lease ${lease} --stop\``;
   const restart = `\`${cli} lease restart --lease ${lease}\``;
@@ -37,6 +40,11 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "LEASE_HELD": {
       if (!has("holder")) return TRANSIENT;
       const stale = (details.holder as { staleReason?: unknown } | undefined)?.staleReason;
+      if (has("phone")) {
+        return stale
+          ? `This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise ask the user. Run \`${cli} lease acquire --phone ${phone} --reclaim --purpose P\` only after the holder or the user confirms that work has stopped.`
+          : `This phone is leased. If the lease is your own (\`${cli} lease status\` shows its worktree and purpose), use its ID: \`${cli} lease check --lease ID\` returns the phone's current serial for \`${cli} dhu-start SERIAL --lease ID\`. If it is not, do not use its ID: run \`${cli} lease acquire --phone ${phone} --wait 15m --purpose P\` once, and if that fails too, ask the user. Expiry alone does not free it.`;
+      }
       return stale
         ? `This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise use another AVD. Only after the holder or the user confirms that work has stopped, run ${acquire(`--avd ${name} --reclaim `)}, or ${recover} if that AVD was deleted.`
         : `This is leased; \`${cli} lease status\` shows each lease's worktree and purpose. If the lease is your own, use its ID: \`${cli} start ${name} --lease ID\`, or \`${cli} lease release --lease ID\` before changing or deleting the AVD. If it is not, do not use its ID: run ${acquire("")} for any free AVD. Expiry alone does not free this one.`;
@@ -73,6 +81,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "LEASE_MARKER_FAILED":
       return `You still hold this lease. Run ${restart} to boot it again. If restart is refused, or you are done, run ${release}.`;
     case "LEASE_WRONG_DEVICE":
+      if (has("phone")) return `This lease holds a phone, which leases never start, stop or restart. Use only a serial from ${check}. When done, run \`${cli} lease release --lease ${lease}\`.`;
       if (has("serial") || has("avd")) return "Use only the device this lease holds, given in details.";
       return noLongerCovers(cli, lease, acquire(""));
     case "LEASE_REBOOTED":
@@ -98,6 +107,14 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
       if (has("lease")) return `Retry the restart once. If the port is still taken, run ${release} and acquire again without --port.`;
       if (has("port") || has("serial")) return "Omit --port unless a tool needs that exact serial.";
       return "Every emulator port is in use. Release and stop the leases you no longer need, then retry. If none are yours, tell the user.";
+
+    case "PHONE_ON_HOLD":
+      return "The phone's owner has taken it back. Stop using it now, including any run in progress. Ask the user. Do not end the hold unless they tell you to.";
+    case "PHONE_NOT_CONNECTED":
+      return `\`${cli} lease status\` lists connected phones. If details.unreadable shows this one as unauthorized, its owner must accept the USB debugging prompt. Do not switch to another phone unless the task allows it.`;
+    case "PHONE_UNIDENTIFIED":
+      return has("phones") ? "Name the phone by its hardware serial from details.phones."
+        : "This phone cannot be leased safely as connected. Do not use it; report it to the user.";
 
     case "ADB_QUERY_FAILED":
       return `Nothing is confirmed; the message says which check failed. ${CANNOT_TELL}`;
@@ -167,6 +184,9 @@ export function resultHint(command: string, data: unknown, options: { leased: bo
   const serial = checked(result.serial, SERIAL, "SERIAL");
   switch (command) {
     case "lease acquire":
+      if (result.phone !== undefined) {
+        return `Use only ${checked(result.serial, PHONE_NAME, "SERIAL")}, and name it in every device command. Its serial can change; \`${cli} lease check --lease ${lease}\` returns the current one. Before expiresAt, run \`${cli} lease renew --lease ${lease}\`. When done, run \`${cli} lease release --lease ${lease}\`.`;
+      }
       return `Use only ${serial}, and name it in every device command. Before expiresAt, run \`${cli} lease renew --lease ${lease}\`. When done, run \`${cli} lease release --lease ${lease}\`, or ${`\`${cli} lease release --lease ${lease} --stop\``} to shut the emulator down too.`;
     case "lease restart":
       return `Use ${serial} from now on; it can change on restart.`;

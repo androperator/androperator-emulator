@@ -32,6 +32,9 @@ export const LEASE_ERROR_CODES = [
   "LEASE_OPTION_REFUSED",
   "LEASE_CONFLICTING_RECORDS",
   "LEASE_NOT_EMPTY",
+  "PHONE_NOT_CONNECTED",
+  "PHONE_UNIDENTIFIED",
+  "PHONE_ON_HOLD",
 ] as const;
 
 export type LeaseErrorCode = (typeof LEASE_ERROR_CODES)[number];

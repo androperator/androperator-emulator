@@ -15,9 +15,9 @@ export {
   ensureSystemImageInstalled, createAvd, deleteAvd, waitForEmulatorRegistration, waitForBootCompletion,
 } from "./lifecycle.js";
 export {
-  leaseSupport, leaseStatus, acquireLease, checkLease, renewLease, restartLease, releaseLease, recoverLease,
+  leaseSupport, leaseStatus, acquireLease, acquirePhoneLease, holdPhone, unholdPhone, checkLease, renewLease, restartLease, releaseLease, recoverLease,
   setLeaseMaintenance, leaseMaintenanceStatus, startEmulator, stopEmulator, pinTarget, writeDeviceSetting,
-  type LeaseSupport, type LeaseAcquireRequest, type StartMode, type StartEmulatorRequest, type StartEmulatorResult,
+  type LeaseSupport, type LeaseAcquireRequest, type PhoneLeaseAcquireRequest, type StartMode, type StartEmulatorRequest, type StartEmulatorResult,
   type EmulatorHandle, type PinnedTarget,
 } from "./leaseApi.js";
 export * from "./validation.js";

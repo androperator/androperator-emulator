@@ -6,6 +6,7 @@ import { Section, MARKER, iso, noKill, type DeviceState, type Placed } from "./c
 import { Observation } from "./observe.js";
 import type { ContainmentAllowlist } from "./containment.js";
 import { sameSession, withState, type Launch, type LeaseFileRecord, type LeaseRecord, type Owner, type Session, type ProcessIdentity, sameIdentity } from "./records.js";
+import { PhoneLeases } from "./phones.js";
 import type { LeaseStore, StoredRecord } from "./store.js";
 
 export const LEASE_START_OPTIONS = ["-no-snapshot"];
@@ -100,7 +101,12 @@ export interface RecoverEntry {
 }
 
 export class LeaseEngine {
-  constructor(private readonly deps: EngineDeps) {}
+  /** Leases and holds on phones. Emulator operations never read their records. */
+  readonly phones: PhoneLeases;
+
+  constructor(private readonly deps: EngineDeps) {
+    this.phones = new PhoneLeases(deps.host, deps.store);
+  }
 
   private get host(): LeaseHost { return this.deps.host; }
 
@@ -497,6 +503,8 @@ export class LeaseEngine {
 
   private leaseOf(s: Section, id: string): StoredRecord & { record: LeaseRecord } {
     const stored = s.find(id);
+    const phone = stored ? undefined : this.phones.phoneOf(id);
+    if (phone !== undefined) fail("LEASE_WRONG_DEVICE", `Lease ${id} holds a phone, not an emulator`, { lease: id, phone });
     if (!stored || stored.record.kind !== "lease") fail("LEASE_NOT_FOUND", `No lease ${id}`, { lease: id });
     return stored as StoredRecord & { record: LeaseRecord };
   }
@@ -873,6 +881,7 @@ export class LeaseEngine {
   // --- status and maintenance -----------------------------------------------
 
   async status() {
+    const { phones, unidentified } = await this.phones.status();
     return this.section(async (s, avds) => {
       const byPath = new Map<string, AvdInfo[]>();
       for (const avd of avds) byPath.set(avd.path, [...(byPath.get(avd.path) ?? []), avd]);
@@ -915,14 +924,15 @@ export class LeaseEngine {
       const names = new Set(avds.map((a) => nameKey(a.name)));
       const orphans = s.fleet.records.filter((r) => !known.has(r.record.path) && !names.has(nameKey(r.name))).map((r) => ({ holder: holderOf(r) as ReturnType<typeof holderOf> | null, recordFiles: [r.file] }));
       for (const c of s.fleet.corrupt) if (!names.has(nameKey(c.name))) orphans.push({ holder: null, recordFiles: [c.file] });
-      return { root: this.deps.store.root, endpoint: this.host.endpoint.key, maintenance: this.deps.store.maintenance(), avds: rows, orphans };
+      return { root: this.deps.store.root, endpoint: this.host.endpoint.key, maintenance: this.deps.store.maintenance(), avds: rows, orphans, phones, unidentified };
     }, { exempt: true });
   }
 
   async maintenance(action: "on" | "off" | "status", requireEmpty = false) {
     return this.section(async (s) => {
       if (action === "on") {
-        if (requireEmpty && (s.fleet.records.length || s.fleet.corrupt.length)) fail("LEASE_NOT_EMPTY", "Lease records exist", { files: [...s.fleet.records.map((r) => r.file), ...s.fleet.corrupt.map((c) => c.file)] });
+        const files = [...s.fleet.records.map((r) => r.file), ...s.fleet.corrupt.map((c) => c.file), ...this.phones.inUse()];
+        if (requireEmpty && files.length) fail("LEASE_NOT_EMPTY", "Lease records exist", { files });
         this.deps.store.setMaintenance(true);
       } else if (action === "off") this.deps.store.setMaintenance(false);
       return { maintenance: this.deps.store.maintenance() };
