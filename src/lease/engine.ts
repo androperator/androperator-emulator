@@ -346,20 +346,21 @@ export class LeaseEngine {
     update((l) => { l.phase = "possibly-launched"; });
   }
 
-  /** Registration and boot wait, unlocked. Returns true when booted (or registered, for ordinary starts). */
-  async awaitBoot(id: string, launchId: string | null, serial: string, path: string, timeoutMs: number, untilBooted: boolean): Promise<boolean> {
+  /** Registration and boot wait, unlocked. `booted` means registered, for ordinary starts. */
+  async awaitBoot(id: string, launch: Launch, serial: string, path: string, timeoutMs: number, untilBooted: boolean): Promise<"booted" | "timeout" | "exited"> {
     const end = this.host.now() + timeoutMs;
-    let registered = launchId === null;
+    const exited = this.exitWatch(launch, path);
+    let registered = false;
     for (;;) {
       try {
         const devices = await this.host.adbDevices();
         const device = devices.find((d) => d.serial === serial); // an offline guest is registered too
         if (device && (await this.host.resolveAvd(await this.host.avdName(serial))) === path) {
-          if (!registered) registered = await this.markRegistered(id, launchId!);
-          if (registered && !untilBooted) return true;
+          if (!registered) registered = await this.markRegistered(id, launch.id);
+          if (registered && !untilBooted) return "booted";
           if (registered) {
             const prop = await this.host.shell(serial, "getprop sys.boot_completed");
-            if (prop.exitCode === 0 && prop.stdout.trim() === "1") return true;
+            if (prop.exitCode === 0 && prop.stdout.trim() === "1") return "booted";
           }
         }
       } catch (error) {
@@ -367,9 +368,34 @@ export class LeaseEngine {
         if (isFailure(error) && (error.code === "LEASE_NOT_FOUND" || error.code === "LEASE_STORE_ERROR")) throw error;
         // Otherwise the device is not up yet.
       }
-      if (this.host.now() >= end) return false;
+      if (await exited()) return "exited";
+      if (this.host.now() >= end) return "timeout";
       await this.host.sleep(3_000);
     }
+  }
+
+  /**
+   * A check to call on every poll, unlocked: has the launch exited? Yes only when two polls in a
+   * row find neither the launcher nor a member of its group, and a section then finds the
+   * same and no emulator of the directory. A failed read is not an exit.
+   */
+  private exitWatch(launch: Launch, path: string): () => Promise<boolean> {
+    let missed = 0;
+    const missing = async (see: Observation) => !(await see.ownLaunchAlive(launch));
+    const orCannotTell = async (look: () => Promise<boolean>) => {
+      try {
+        return await look();
+      } catch (error) {
+        if (!isFailure(error)) throw error;
+        return false;
+      }
+    };
+    return async () => {
+      missed = await orCannotTell(() => missing(new Observation(this.host, () => []))) ? missed + 1 : 0;
+      if (missed < 2) return false;
+      missed = 0;
+      return orCannotTell(() => this.section(async (s) => await missing(s.see) && !(await s.see.isRunning(path, s.records)), { exempt: true }));
+    };
   }
 
   private async markRegistered(id: string, launchId: string): Promise<boolean> {
@@ -390,8 +416,9 @@ export class LeaseEngine {
     const timeoutMs = (request.bootTimeoutSeconds ?? 180) * 1000;
     const record = await this.section(async (s) => s.require(claim.id).record as LeaseRecord, { exempt: true });
     if (claim.launchId !== null) {
-      const booted = await this.awaitBoot(claim.id, claim.launchId, record.serial, record.path, timeoutMs, true);
-      if (!booted) await this.bootTimeout(claim.id, claim.launchId, false);
+      if (record.launch?.id !== claim.launchId) fail("LEASE_NOT_FOUND", `Lease ${claim.id} was replaced during the boot`, { lease: claim.id });
+      const outcome = await this.awaitBoot(claim.id, record.launch, record.serial, record.path, timeoutMs, true);
+      if (outcome !== "booted") await this.bootFailed(claim.id, claim.launchId, false, outcome);
     }
     const ready = await this.finalize(claim.id, claim.launchId);
     const expires = Date.parse(ready.expiresAt);
@@ -465,39 +492,44 @@ export class LeaseEngine {
     }, { exempt: true });
   }
 
-  /** Boot timeout (continuation section). Always throws. */
-  async bootTimeout(id: string, launchId: string, restarted: boolean): Promise<never> {
+  /** The boot timed out, or its emulator exited (continuation section). Always throws. */
+  async bootFailed(id: string, launchId: string, restarted: boolean, cause: "timeout" | "exited"): Promise<never> {
     return this.section(async (s) => {
       const stored = s.find(id);
       const record = stored?.record as LeaseRecord | undefined;
       if (!record || record.launch?.id !== launchId) fail("LEASE_NOT_FOUND", `Lease ${id} was replaced during the boot`, { lease: id });
-      const timeout = (details: Record<string, unknown> = {}) => fail("EMULATOR_BOOT_TIMEOUT", `${record.avd} did not boot in time`,
-        { lease: id, avd: record.avd, leaseKept: s.find(id) !== undefined, log: record.launch!.log, ...details });
+      const { log } = record.launch;
+      const [code, what] = cause === "exited"
+        ? ["EMULATOR_START_FAILED", `${record.avd}'s emulator exited before it finished booting`] as const
+        : ["EMULATOR_BOOT_TIMEOUT", `${record.avd} did not boot in time`] as const;
+      const note = cause === "exited" ? "emulator exited during its boot" : "boot timed out";
+      const failed = (details: Record<string, unknown> = {}) => fail(code, what,
+        { lease: id, avd: record.avd, leaseKept: s.find(id) !== undefined, log, ...(cause === "exited" ? { exited: true } : {}), ...details });
       if (record.state === "stopping") {
         if (await s.finishStopping(stored!)) s.remove(s.require(id));
-        return timeout();
+        return failed();
       }
-      if (record.state !== "booting") return timeout();
+      if (record.state !== "booting") return failed();
       const finishWithoutDevice = () => {
         const current = s.require(id);
-        if (restarted) s.write(withState(current.record, "failed", { session: null, note: "boot timed out" }));
+        if (restarted) s.write(withState(current.record, "failed", { session: null, note }));
         else s.remove(current);
       };
       let state: DeviceState | "cannot-tell";
       try { state = await s.deviceState(record); } catch (error) { if (!isFailure(error)) throw error; state = "cannot-tell"; }
       if (state === "own-registered") {
-        if (!(await s.stop(stored!, state))) fail("LEASE_NOT_GONE", `${record.avd} did not boot in time and is not confirmed gone`, { lease: id, avd: record.avd, recover: true });
+        if (!(await s.stop(stored!, state))) fail("LEASE_NOT_GONE", `${what} and is not confirmed gone`, { lease: id, avd: record.avd, log, recover: true });
         finishWithoutDevice();
-        return timeout();
+        return failed();
       }
       if (state === "foreign" || (state === "absent" && (await s.gone(record)))) {
         finishWithoutDevice();
-        return timeout();
+        return failed();
       }
       const { expected: _e, ...rest } = record;
       void _e;
-      s.write(withState(rest as LeaseFileRecord, "failed", { session: null, note: "boot timed out" }));
-      return timeout({ recover: true });
+      s.write(withState(rest as LeaseFileRecord, "failed", { session: null, note }));
+      return failed({ recover: true });
     }, { exempt: true });
   }
 
@@ -528,7 +560,7 @@ export class LeaseEngine {
   async check(request: { lease: string; serial?: string; avds?: string[] }) {
     return this.section(async (s, avds) => {
       const { record } = await this.verifyHeld(s, avds, request);
-      return { lease: record.id, avd: record.avd, serial: record.serial, ...this.expiry(record) };
+      return { lease: record.id, avd: record.avd, serial: record.serial, bootId: record.session.bootId, ...this.expiry(record) };
     }, { exempt: true });
   }
 
@@ -699,13 +731,14 @@ export class LeaseEngine {
     void _st; void _ex;
     s.write({ ...rest, state: "booting", serial: `emulator-${port}`, port, session: null, expected: null, note: null, replaces: null, launch } as LeaseFileRecord);
     await this.runLaunch(s, record.id, current.avd, port, { createdHere: false });
-    return { id: record.id, launchId: launch.id, serial: `emulator-${port}`, path: current.path };
+    const launched = (s.require(record.id).record as { launch: Launch }).launch;
+    return { id: record.id, launch: launched, serial: `emulator-${port}`, path: current.path };
   }
 
-  private async completeRestart(claim: { id: string; launchId: string; serial: string; path: string }, bootTimeoutSeconds = 180) {
-    const booted = await this.awaitBoot(claim.id, claim.launchId, claim.serial, claim.path, bootTimeoutSeconds * 1000, true);
-    if (!booted) await this.bootTimeout(claim.id, claim.launchId, true);
-    const ready = await this.finalize(claim.id, claim.launchId);
+  private async completeRestart(claim: { id: string; launch: Launch; serial: string; path: string }, bootTimeoutSeconds = 180) {
+    const outcome = await this.awaitBoot(claim.id, claim.launch, claim.serial, claim.path, bootTimeoutSeconds * 1000, true);
+    if (outcome !== "booted") await this.bootFailed(claim.id, claim.launch.id, true, outcome);
+    const ready = await this.finalize(claim.id, claim.launch.id);
     return { lease: ready.id, avd: ready.avd, serial: ready.serial, ...this.expiry(ready), launch: ready.launch ? { id: ready.launch.id, pid: ready.launch.pid, log: ready.launch.log } : null };
   }
 
@@ -996,10 +1029,14 @@ export class LeaseEngine {
     }
     // If another section removed the reservation (R1 found the launch registered), the
     // continuation below decides by the launch handle's identity.
-    const registered = await this.awaitBoot(claim.id!, claim.launch!.id, claim.serial!, claim.path!, timeoutMs, false).catch((error) => {
-      if (isFailure(error) && error.code === "LEASE_NOT_FOUND") return true;
+    const outcome = await this.awaitBoot(claim.id!, claim.launch!, claim.serial!, claim.path!, timeoutMs, false).catch((error) => {
+      if (isFailure(error) && error.code === "LEASE_NOT_FOUND") return "booted" as const;
       throw error;
     });
+    const registered = outcome === "booted";
+    const failed = (what: string, details: { recover?: boolean } = {}) => fail("EMULATOR_START_FAILED", `${request.name}${what}`,
+      { avd: request.name, log: claim.launch!.log, ...(outcome === "exited" ? { exited: true } : {}), ...(details.recover ? details : {}) });
+    const unregistered = outcome === "exited" ? "'s emulator exited before it registered" : " did not register in time";
     const handle = { avd: request.name, path: claim.path!, serial: claim.serial!, launch: { pid: claim.launch!.pid!, startSec: claim.launch!.startSec!, startUsec: claim.launch!.startUsec!, pgid: claim.launch!.pgid! } };
     await this.section(async (s) => {
       const stored = s.find(claim.id!);
@@ -1008,9 +1045,9 @@ export class LeaseEngine {
         if (registered && record.state === "booting") { s.remove(stored!); return; }
         if (record.state === "stopping") {
           if (await s.finishStopping(stored!)) s.remove(s.require(record.id));
-          fail("EMULATOR_START_FAILED", `${request.name} was stopped while starting`, { avd: request.name, recover: !!s.find(record.id) });
+          failed(" was stopped while starting", { recover: !!s.find(record.id) });
         }
-        if (record.state !== "booting") fail("EMULATOR_START_FAILED", `${request.name} did not register`, { avd: request.name, recover: true });
+        if (record.state !== "booting") failed(" did not register", { recover: true });
         let state: DeviceState | "cannot-tell";
         try {
           state = await s.deviceState(record);
@@ -1019,20 +1056,20 @@ export class LeaseEngine {
           state = "cannot-tell";
         }
         if (state === "own-registered") {
-          if (!(await s.stop(stored!, state))) fail("EMULATOR_START_FAILED", `${request.name} did not register and is not confirmed gone`, { avd: request.name, recover: true });
+          if (!(await s.stop(stored!, state))) failed(" did not register and is not confirmed gone", { recover: true });
           s.remove(s.require(record.id));
-          fail("EMULATOR_START_FAILED", `${request.name} did not register in time`);
+          failed(unregistered);
         }
         if (state === "foreign" || (state === "absent" && (await s.gone(record)))) {
           s.remove(s.require(record.id));
-          fail("EMULATOR_START_FAILED", `${request.name} did not register in time`);
+          failed(unregistered);
         }
         s.write(withState(record as LeaseFileRecord, "failed"));
-        fail("EMULATOR_START_FAILED", `${request.name} did not register in time`, { avd: request.name, recover: true });
+        failed(unregistered, { recover: true });
       }
-      if (!registered || !(await this.handleRegistered(s, handle))) fail("EMULATOR_START_FAILED", `${request.name}'s start was superseded`);
+      if (!registered || !(await this.handleRegistered(s, handle))) failed(outcome === "exited" ? unregistered : "'s start was superseded");
     }, { exempt: true });
-    await this.awaitBooted({ name: request.name, path: handle.path, serial: handle.serial }, deadline, (s) => this.handleRegistered(s, handle));
+    await this.awaitBooted({ name: request.name, path: handle.path, serial: handle.serial }, deadline, (s) => this.handleRegistered(s, handle), claim.launch!);
     return { avdName: request.name, serial: claim.serial!, booted: true, started: true, handle };
   }
 
@@ -1044,7 +1081,9 @@ export class LeaseEngine {
    * replacement's boot. An idle record of a lease that came and went is removed, as when a
    * start finds one: the emulator is in unleased use from here.
    */
-  private async awaitBooted({ name, path, serial }: { name: string; path: string; serial: string }, deadline: number, stillOurs: (s: Section) => Promise<boolean>): Promise<void> {
+  private async awaitBooted({ name, path, serial }: { name: string; path: string; serial: string }, deadline: number, stillOurs: (s: Section) => Promise<boolean>, launch?: Launch): Promise<void> {
+    const exited = launch && this.exitWatch(launch, path);
+    const log = launch && { log: launch.log };
     for (;;) {
       try {
         const prop = await this.host.shell(serial, "getprop sys.boot_completed");
@@ -1052,7 +1091,8 @@ export class LeaseEngine {
       } catch {
         // Not up yet.
       }
-      if (this.host.now() >= deadline) fail("EMULATOR_BOOT_TIMEOUT", `Timed out waiting for emulator ${serial} to finish booting`, { serial });
+      if (exited && await exited()) fail("EMULATOR_START_FAILED", `${name}'s emulator exited before it finished booting`, { avd: name, ...log, exited: true });
+      if (this.host.now() >= deadline) fail("EMULATOR_BOOT_TIMEOUT", `Timed out waiting for emulator ${serial} to finish booting`, { serial, ...log });
       await this.host.sleep(3_000);
     }
     await this.section(async (s) => {
@@ -1072,7 +1112,7 @@ export class LeaseEngine {
     if (!(await s.see.matches(handle.launch)) && (await s.see.groupMembers(handle.launch.pgid)).length === 0) return false;
     try {
       const process = await s.see.emulatorProcess(handle.serial, handle.path, s.records);
-      return process.pgid === handle.launch.pgid;
+      return (await s.see.ofLaunch(handle.launch, process)) !== null;
     } catch {
       return false;
     }

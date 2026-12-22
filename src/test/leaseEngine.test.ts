@@ -9,7 +9,7 @@ import { ContainmentAllowlist } from "../lease/containment.js";
 import { errorHint } from "../hints.js";
 import { LeaseEngine, type AcquireRequest } from "../lease/engine.js";
 import { LeaseStore } from "../lease/store.js";
-import type { LeaseFileRecord } from "../lease/records.js";
+import { withState, type LeaseFileRecord } from "../lease/records.js";
 import { FakeLeaseHost, type FakeEmulator } from "./fakes/FakeLeaseHost.js";
 
 let root: string;
@@ -1906,4 +1906,222 @@ describe("phase 3: SDK mutations", () => {
     }), "ANDROID_AVD_CREATE_FAILED");
     assert.deepEqual(host.sdkCommands.map((args) => args[0]), ["create"]);
   });
+});
+
+describe("which process is the launch's own emulator", () => {
+  const NAMED = "/tweaks/launches/1a2b/sdk/emulator/qemu/darwin-aarch64/Pixel";
+
+  test("a launcher that replaces itself with a program elsewhere registers, leased and unleased", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("Other");
+    host.nextLaunch = { execInPlace: NAMED };
+    const lease = await acquire({ avd: "Pixel", window: true });
+    assert.equal(record("Pixel").state, "ready");
+    await engine.release({ lease: lease.lease, stop: true });
+    host.nextLaunch = { execInPlace: NAMED };
+    const started = await engine.startOrdinary({ name: "Other" });
+    assert.equal(started.started, true);
+    await engine.pinTarget({ handle: started.handle! });
+  });
+
+  test("a program elsewhere in the group that the launcher did not become is not ours", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { bootAfterMs: null };
+    host.at(1_000, () => { host.emulator("emulator-5554")!.process.path = NAMED; });
+    await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    assert.deepEqual([record("Pixel").state, host.kills], ["failed", []]);
+  });
+
+  test("a stranger that reuses the launch's PID and group is not ours", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { registerAfterMs: null, bootAfterMs: null };
+    host.at(1_000, () => {
+      const launcher = host.processes.find((p) => p.pid === host.launches[0].pid)!;
+      const emulator = host.emulator("emulator-5554")!;
+      // Same AVD, serial, group and QEMU, but the group's leader started later.
+      launcher.startSec += 1;
+      emulator.listed = true;
+      emulator.booted = true;
+    });
+    const error = await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    assert.equal((error.details as Record<string, unknown>).recover, true);
+    assert.deepEqual([record("Pixel").state, host.kills, host.signals], ["failed", [], []]);
+  });
+
+  test("the launch's PID with another start time is not the launcher", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { execInPlace: NAMED, registerAfterMs: 3_000 };
+    host.at(1_000, () => { host.emulator("emulator-5554")!.process.startUsec += 1; });
+    await rejects(acquire({ avd: "Pixel", window: true, bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    assert.deepEqual(host.kills, []);
+  });
+});
+
+describe("an emulator that exits during its boot", () => {
+  const contained = () => {
+    engine = new LeaseEngine({ host, store, containment: { covers: async () => true } as unknown as ContainmentAllowlist, avdHome: "/avds" });
+  };
+  const details = (error: Record<string, unknown>) => error.details as Record<string, unknown>;
+  /** Runs the operation and returns its failure with the simulated seconds it took. */
+  const failure = async (operation: () => Promise<unknown>, code = "EMULATOR_START_FAILED") => {
+    const start = host.now();
+    const error = await rejects(operation(), code);
+    return { error, details: details(error), seconds: (host.now() - start) / 1000 };
+  };
+
+  test("a lease fails promptly, names the log and keeps its record until recover", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { exitAfterMs: 1_000, registerAfterMs: null };
+    const { details: got, seconds } = await failure(() => acquire({ avd: "Pixel" }));
+    assert.ok(seconds <= 15, `took ${seconds} s`);
+    assert.deepEqual(got, { lease: record("Pixel").id, avd: "Pixel", leaseKept: true, log: got.log, exited: true, recover: true });
+    assert.match(got.log as string, /Pixel/);
+    assert.deepEqual([record("Pixel").state, host.kills, host.signals], ["failed", [], []]);
+    // The hint's own steps work.
+    assert.match(errorHint({ code: "EMULATOR_START_FAILED", details: got })!, /details\.log.*lease recover --avd Pixel/);
+    assert.equal((await engine.recover({ avd: "Pixel" })).recovered, true);
+    assert.deepEqual(host.signals, []);
+    assert.equal((await acquire({ avd: "Pixel" })).avd, "Pixel");
+  });
+
+  test("a launch known to stay in its group frees the AVD and its port", async () => {
+    contained();
+    host.addAvd("Pixel");
+    host.nextLaunch = { exitAfterMs: 1_000, registerAfterMs: null };
+    const { details: got } = await failure(() => acquire({ avd: "Pixel", port: 5554 }));
+    assert.deepEqual([got.leaseKept, got.exited, got.recover], [false, true, undefined]);
+    assert.deepEqual(records(), []);
+    assert.equal((await acquire({ avd: "Pixel", port: 5554 })).serial, "emulator-5554");
+  });
+
+  test("an unleased start reports the exit, before and after it registers", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { exitAfterMs: 1_000, registerAfterMs: null };
+    const before = await failure(() => engine.startOrdinary({ name: "Pixel" }));
+    assert.ok(before.seconds <= 15, `took ${before.seconds} s`);
+    assert.deepEqual(before.details, { avd: "Pixel", log: before.details.log, exited: true, recover: true });
+    assert.equal(record("Pixel").state, "failed");
+    await engine.recover({ avd: "Pixel" });
+    host.nextLaunch = { registerAfterMs: 1_000, bootAfterMs: null, exitAfterMs: 20_000 };
+    const after = await failure(() => engine.startOrdinary({ name: "Pixel" }));
+    assert.ok(after.seconds <= 32, `took ${after.seconds} s`);
+    assert.deepEqual(after.details, { avd: "Pixel", log: after.details.log, exited: true });
+    assert.match(after.details.log as string, /Pixel/);
+    assert.deepEqual(records(), []);
+  });
+
+  test("a registered lease that exits is removed when new and kept as failed after a restart", async () => {
+    host.addAvd("Pixel");
+    const script = { registerAfterMs: 1_000, bootAfterMs: null, exitAfterMs: 20_000 };
+    host.nextLaunch = script;
+    const fresh = await failure(() => acquire({ avd: "Pixel" }));
+    assert.ok(fresh.seconds <= 32, `took ${fresh.seconds} s`);
+    assert.deepEqual([fresh.details.leaseKept, fresh.details.exited, records()], [false, true, []]);
+    const lease = await acquire({ avd: "Pixel" });
+    host.nextLaunch = script;
+    const restarted = await failure(() => engine.restart({ lease: lease.lease }));
+    assert.deepEqual([restarted.details.leaseKept, restarted.details.exited, restarted.details.recover], [true, true, undefined]);
+    assert.equal(record("Pixel").state, "failed");
+    assert.equal((await engine.restart({ lease: lease.lease })).lease, lease.lease);
+  });
+
+  test("keeps waiting while anything of the launch may still run", async () => {
+    for (const left of ["a group member", "the AVD in another group"]) {
+      host = new FakeLeaseHost();
+      engine = new LeaseEngine({ host, store, containment: { covers: async () => true } as unknown as ContainmentAllowlist, avdHome: "/avds" });
+      host.addAvd("Pixel");
+      host.nextLaunch = { registerAfterMs: null, bootAfterMs: null };
+      host.at(1_000, () => {
+        const qemu = host.emulator("emulator-5554")!.process;
+        host.kill(host.launches[0].pid);
+        if (left !== "a group member") qemu.pgid = qemu.pid;
+      });
+      const { details: got, seconds } = await failure(() => acquire({ avd: "Pixel", bootTimeoutSeconds: 60 }), "EMULATOR_BOOT_TIMEOUT");
+      assert.ok(seconds >= 60, `${left}: gave up after ${seconds} s`);
+      assert.deepEqual([got.exited, host.signals], [undefined, []], left);
+      // Nobody else gets the AVD: the record blocks it, or the emulator itself does.
+      const another = await failure(() => acquire({ avd: "Pixel" }), left === "a group member" ? "LEASE_HELD" : "LEASE_RUNNING_UNLEASED");
+      assert.ok(another.seconds < 5);
+      for (const stored of store.read().records) store.remove(stored.file);
+    }
+  });
+
+  test("one look that finds nothing, or a look that fails, is not an exit", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { registerAfterMs: 12_000, bootAfterMs: 15_000 };
+    // Out of sight for one poll only.
+    host.at(2_000, () => { const all = host.processes; host.processes = []; host.at(2_000, () => { host.processes = all; }); });
+    assert.equal((await acquire({ avd: "Pixel" })).avd, "Pixel");
+    for (const broken of ["psFails", "procinfoFails", "adbFails"] as const) {
+      const name = `Pixel_${broken}`;
+      host.addAvd(name);
+      host.nextLaunch = { exitAfterMs: 1_000, registerAfterMs: null };
+      host.at(500, () => { host[broken] = true; });
+      const { details: got, seconds } = await failure(() => acquire({ avd: name, bootTimeoutSeconds: 40 }), "EMULATOR_BOOT_TIMEOUT");
+      assert.ok(seconds >= 40, `${broken}: gave up after ${seconds} s`);
+      assert.equal(got.exited, undefined);
+      assert.deepEqual([record(name).state, got.log !== undefined], ["failed", true]);
+      host[broken] = false;
+    }
+  });
+
+  test("a stranger with the launch's PID is not signaled", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { exitAfterMs: 1_000, registerAfterMs: null };
+    host.at(1_500, () => {
+      const stranger = host.spawnProcess("/usr/bin/other", "/usr/bin/other");
+      stranger.pid = host.launches[0].pid;
+      stranger.pgid = 1;
+    });
+    const { details: got } = await failure(() => acquire({ avd: "Pixel" }));
+    assert.equal(got.exited, true);
+    assert.equal((await engine.recover({ avd: "Pixel" })).recovered, true);
+    assert.deepEqual([host.signals, host.kills], [[], []]);
+    assert.ok(host.processes.some((p) => p.args === "/usr/bin/other"));
+  });
+
+  test("a record another operation replaced or is stopping is left to it", async () => {
+    host.addAvd("Pixel");
+    const path = join(root, "leases", "Pixel.json");
+    let change = (saved: Record<string, unknown>): Record<string, unknown> => ({ ...saved, id: "0ddba11a" });
+    const during = () => {
+      host.nextLaunch = { exitAfterMs: 1_000, registerAfterMs: null };
+      host.at(1_500, () => { writeFileSync(path, JSON.stringify(change(JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>))); });
+      return acquire({ avd: "Pixel" });
+    };
+    await failure(during, "LEASE_NOT_FOUND");
+    assert.deepEqual([record("Pixel").id, record("Pixel").state], ["0ddba11a", "booting"]);
+    rmSync(path);
+    change = (saved) => withState(saved as unknown as LeaseFileRecord, "stopping", { stoppingSince: new Date(host.now()).toISOString() }) as unknown as Record<string, unknown>;
+    const { details: got } = await failure(during);
+    assert.deepEqual([got.exited, record("Pixel").state], [true, "stopping"]);
+  });
+
+  test("a starter that is killed after the exit leaves a record that recover clears", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { exitAfterMs: 1_000, registerAfterMs: null };
+    const sleep = host.sleep.bind(host);
+    host.sleep = async () => { throw new Error("killed"); };
+    await assert.rejects(acquire({ avd: "Pixel", ttlSeconds: 60 }), /killed/);
+    host.sleep = sleep;
+    assert.equal(record("Pixel").state, "booting");
+    host.advance(61_000);
+    assert.equal((await engine.recover({ avd: "Pixel" })).recovered, true);
+  });
+
+  test("a barrier that waiting cannot pass does not hold the lock", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { exitAfterMs: 1_000, registerAfterMs: null };
+    await failure(() => acquire({ avd: "Pixel" }));
+    const { seconds } = await failure(() => acquire({ avd: "Pixel", reclaim: true }), "LEASE_NOT_GONE");
+    assert.ok(seconds < 5, `took ${seconds} s`);
+  });
+});
+
+test("check returns the boot it verified, and still refuses a later one", async () => {
+  host.addAvd("Pixel");
+  const lease = await acquire({ avd: "Pixel" });
+  assert.equal((await engine.check({ lease: lease.lease }) as { bootId?: string }).bootId, host.emulator(lease.serial)!.bootId);
+  host.emulator(lease.serial)!.bootId = host.newBootId();
+  await rejects(engine.check({ lease: lease.lease }), "LEASE_REBOOTED");
 });
