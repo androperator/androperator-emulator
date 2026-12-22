@@ -41,6 +41,7 @@
     "waitForEmulatorRegistration": "read-only",
     "desktopHeadUnitStatus": "read-only",
     "desktopHeadUnitPath": "pure",
+    "errorHint": "pure",
     "desktopHeadUnitPackage": "constant",
     "ERROR_CODES": "constant",
     "getDefaultRuntimeConfig": "pure",

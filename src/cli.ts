@@ -6,48 +6,39 @@ import { getDefaultRuntimeConfig, listRunningEmulators, listConfiguredAvds, insp
   listHardwareProfiles, listSystemImages, desktopHeadUnitStatus, installDesktopHeadUnit, runDesktopHeadUnit,
   leaseSupport, leaseStatus, acquireLease, checkLease, renewLease, restartLease, releaseLease, recoverLease,
   setLeaseMaintenance, leaseMaintenanceStatus, startEmulator, stopEmulator, type StartMode } from "./index.js";
+import { CLI_NAME, commands, leaseCommands } from "./commands.js";
+import { errorHint, resultHint } from "./hints.js";
 
-const commands = {
-  "dhu-status": "dhu-status", "dhu-install": "dhu-install", "dhu-start": "dhu-start <serial>",
-  profiles: "profiles", images: "images [--installed]",
-  list: "list", inspect: "inspect <name>", status: "status",
-  download: "download <system-image> [--accept-licenses]",
-  create: "create <name> --image <system-image> --profile <hardware-profile> --storage-size <12G> [--replace] [--accept-licenses]",
-  start: "start <name> [--mode cold|quick|wipe] [--headless] [--lease ID]", stop: "stop --serial <emulator-N> [--lease ID]",
-  delete: "delete <name>", wait: "wait <serial> [--timeout-ms <180000>]", storage: "storage <name> --storage-size <12G>",
-  lease: "lease status|acquire|check|renew|restart|release|recover|maintenance (see leaseCommands)",
-};
+/** `hint` is added to the shape of the command that was meant. */
+function usage(message: string, hint?: string): never {
+  throw { code: "USAGE", message, details: { commands, example: `${CLI_NAME} inspect My_AVD` }, hint };
+}
 
-const leaseCommands = {
-  status: "lease status",
-  acquire: "lease acquire --purpose P [--avd NAME | --api N --form F --playstore] [--port P] [--ttl D] [--wait D] [--boot-timeout D] [--window] [--audio] [--take-running] [--reclaim] [--owner L] [--worktree PATH] [--owner-host H]",
-  check: "lease check --lease ID [--serial S] [--avd NAME ...]",
-  renew: "lease renew --lease ID [--ttl D]",
-  restart: "lease restart --lease ID [--window] [--audio] [--boot-timeout D]",
-  release: "lease release --lease ID [--stop]",
-  recover: "lease recover --avd NAME",
-  maintenance: "lease maintenance on [--require-empty] | off | status",
-};
-
-function usage(message: string): never {
-  throw { code: "USAGE", message, details: { commands, leaseCommands, example: "androperator-emulator inspect My_AVD" } };
+/** The shape of the command `argv` names, also when its options did not parse. */
+function usageHint(argv: string[], extra: string | undefined): string {
+  const at = argv.findIndex((token) => Object.hasOwn(commands, token));
+  const sub = argv[at] === "lease" ? argv.slice(at + 1).find((token) => Object.hasOwn(leaseCommands, token)) : undefined;
+  const shape = sub !== undefined ? leaseCommands[sub as keyof typeof leaseCommands] : at >= 0 && argv[at] !== "lease" ? commands[argv[at] as keyof typeof commands] : undefined;
+  const use = shape === undefined ? `Run \`${CLI_NAME} --help\`.` : `Use: \`${CLI_NAME} ${shape}\`.`;
+  return extra === undefined ? use : `${use} ${extra}`;
 }
 
 const FORMS = ["phone", "fold", "tablet", "wear", "tv", "auto"] as const;
 const MAX_DURATION_SECONDS = 10 * 365 * 24 * 3600;
 
-/** `<n>[s|m|h]`, default unit minutes, `n` a non-negative integer. */
+/** `<n>s|m|h`, or 0. A bare number is refused: it could mean seconds or minutes. */
 function duration(flag: string, value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
-  const match = /^(\d+)([smh]?)$/.exec(value);
-  if (!match) usage(`--${flag} takes <n>[s|m|h] (minutes by default), for example 30m or 90s`);
-  const seconds = Number(match[1]) * ({ s: 1, m: 60, h: 3600, "": 60 } as const)[match[2] as "s" | "m" | "h" | ""];
+  if (value === "0") return 0;
+  const match = /^(\d+)([smh])$/.exec(value);
+  if (!match) usage(`--${flag} takes a number with a unit: s, m or h, for example 90s, 30m or 2h`);
+  const seconds = Number(match[1]) * ({ s: 1, m: 60, h: 3600 } as const)[match[2] as "s" | "m" | "h"];
   if (!Number.isSafeInteger(seconds) || seconds > MAX_DURATION_SECONDS) usage(`--${flag} is too long`);
   return seconds;
 }
 
 function leaseId(value: string | undefined): string {
-  if (value === undefined) usage("--lease ID is required");
+  if (value === undefined) usage("--lease ID is required", `Use the ID your acquire returned. \`${CLI_NAME} lease status\` lists it beside your worktree and purpose.`);
   if (!/^[0-9a-f]{8}$/.test(value)) usage("A lease ID is 8 lowercase hex characters");
   return value;
 }
@@ -58,13 +49,23 @@ function serial(value: string | undefined, flag = "--serial"): string {
   return value;
 }
 
-async function main(): Promise<unknown> {
+/** One value given in several equivalent places, or undefined. */
+function same(what: string, ...given: Array<string | undefined>): string | undefined {
+  const values = [...new Set(given.filter((value) => value !== undefined))];
+  if (values.length > 1) usage(`${what} was given twice with different values`);
+  return values[0];
+}
+
+/** `hinted` names the command for `resultHint`. */
+type Outcome = { data: unknown; hinted?: string; leased?: boolean };
+
+async function main(): Promise<Outcome> {
   const { values, positionals } = parseArgs({ allowPositionals: true, strict: true, options: {
     installed: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean" }, json: { type: "boolean" },
     output: { type: "string" }, image: { type: "string" }, profile: { type: "string" },
     "storage-size": { type: "string" }, replace: { type: "boolean" },
     "accept-licenses": { type: "boolean" }, headless: { type: "boolean" }, "timeout-ms": { type: "string" },
-    mode: { type: "string" }, lease: { type: "string" }, serial: { type: "string" },
+    mode: { type: "string" }, lease: { type: "string" }, serial: { type: "string" }, device: { type: "string" },
     purpose: { type: "string" }, avd: { type: "string", multiple: true }, api: { type: "string" }, form: { type: "string" },
     playstore: { type: "boolean" }, port: { type: "string" }, ttl: { type: "string" }, wait: { type: "string" },
     "boot-timeout": { type: "string" }, window: { type: "boolean" }, audio: { type: "boolean" },
@@ -75,32 +76,43 @@ async function main(): Promise<unknown> {
   if (values.version) {
     const { name, version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     const support = leaseSupport();
-    return {
+    return { data: {
       name, version, protocolVersion: 1,
       capabilities: ["catalog.profiles", "catalog.images", "dhu", ...(support.supported ? ["lease"] : [])],
       ...(support.supported ? { leaseSchema: 2 } : {}),
       ...(support.root !== null ? { leaseRoot: support.root } : {}),
-    };
+    } };
   }
-  if (values.help) return { commands, leaseCommands, output: "One JSON envelope on stdout; exit 0 success, 1 operation failure, 2 usage error" };
+  if (values.help) return { data: { commands, leaseCommands, output: "One JSON envelope on stdout; exit 0 success, 1 operation failure, 2 usage error" } };
   const [command, target, ...extra] = positionals;
   if (!Object.hasOwn(commands, command ?? "")) usage(`Unknown or missing command: ${command ?? ""}; use --help`);
   const config = getDefaultRuntimeConfig();
-  if (command === "lease") return lease(config, target, extra, values);
+  if (command === "lease") {
+    const sub = target === "list" ? "status" : target; // a common first guess
+    return { data: await lease(config, sub, extra, values), hinted: `lease ${sub}` };
+  }
+  return { data: await ordinary(config, command, target, extra, values), hinted: command, leased: values.lease !== undefined };
+}
 
-  const needsTarget = !["list", "status", "profiles", "images", "dhu-status", "dhu-install", "stop"].includes(command);
-  if (extra.length || (needsTarget ? target === undefined || target.trim() === "" : target !== undefined)) usage(`Use ${commands[command as keyof typeof commands]}`);
+async function ordinary(config: ReturnType<typeof getDefaultRuntimeConfig>, command: string, target: string, extra: string[], values: Values): Promise<unknown> {
+  const str = (flag: string) => values[flag] as string | undefined;
+
+  const needsTarget = !["list", "status", "profiles", "images", "dhu-status", "dhu-install"].includes(command);
+  if (command === "stop") {
+    if (target !== undefined && !/^emulator-\d+$/.test(target)) usage("stop takes the serial of a running emulator, not an AVD name", `\`${CLI_NAME} status\` shows the serial each AVD runs on.`);
+    if (extra.length) usage(`Use ${commands.stop}`);
+  } else if (extra.length || (needsTarget ? target === undefined || target.trim() === "" : target !== undefined)) usage(`Use ${commands[command as keyof typeof commands]}`);
   const allowed: Record<string, string[]> = {
     images: ["installed"],
     create: ["image", "profile", "storage-size", "replace", "accept-licenses"],
-    download: ["accept-licenses"], start: ["mode", "headless", "lease"], stop: ["serial", "lease"],
+    download: ["accept-licenses"], start: ["mode", "headless", "lease"], stop: ["serial", "device", "lease"],
     wait: ["timeout-ms"], storage: ["storage-size"],
   };
   for (const flag of Object.keys(values)) {
     if (!["json", "output", ...(allowed[command] ?? [])].includes(flag)) usage(`--${flag} is not valid for ${command}; use ${commands[command as keyof typeof commands]}`);
   }
   function required(flag: "image" | "profile" | "storage-size"): string {
-    const value = values[flag];
+    const value = str(flag);
     if (value === undefined || !value.trim()) usage(`--${flag} requires a nonblank value; use ${commands[command as keyof typeof commands]}`);
     return value;
   }
@@ -116,7 +128,7 @@ async function main(): Promise<unknown> {
       finally { process.removeListener("SIGTERM", stop); process.removeListener("SIGINT", stop); }
     }
     case "profiles": return { profiles: await listHardwareProfiles(config) };
-    case "images": return { images: await listSystemImages(config, { installedOnly: values.installed }) };
+    case "images": return { images: await listSystemImages(config, { installedOnly: !!values.installed }) };
     case "status": return { devices: await listRunningEmulators(config) };
     case "list": {
       const running = await listRunningEmulators(config);
@@ -127,27 +139,27 @@ async function main(): Promise<unknown> {
       return inspectConfiguredAvd(target, new Set(running.map((item) => item.avdName)));
     }
     case "download":
-      await ensureSystemImageInstalled(config, target, { acceptLicenses: values["accept-licenses"] });
+      await ensureSystemImageInstalled(config, target, { acceptLicenses: !!values["accept-licenses"] });
       return { systemImage: target, installed: true };
     case "create":
       await createAvd(config, { name: target, systemImage: required("image"), deviceProfile: required("profile"),
-        dataPartitionSize: required("storage-size"), replace: values.replace, acceptLicenses: values["accept-licenses"] });
+        dataPartitionSize: required("storage-size"), replace: !!values.replace, acceptLicenses: !!values["accept-licenses"] });
       return inspectConfiguredAvd(target);
     case "start": {
-      if (values.mode !== undefined && !["cold", "quick", "wipe"].includes(values.mode)) usage("--mode takes cold, quick or wipe");
-      const started = await startEmulator(config, { name: target, mode: values.mode as StartMode | undefined, headless: values.headless,
-        lease: values.lease === undefined ? undefined : leaseId(values.lease) });
+      if (values.mode !== undefined && !["cold", "quick", "wipe"].includes(str("mode")!)) usage("--mode takes cold, quick or wipe");
+      const started = await startEmulator(config, { name: target, mode: values.mode as StartMode | undefined, headless: !!values.headless,
+        lease: values.lease === undefined ? undefined : leaseId(str("lease")) });
       return { avdName: started.avdName, serial: started.serial, booted: started.booted, started: started.started };
     }
     case "wait": {
-      const timeout = values["timeout-ms"];
+      const timeout = str("timeout-ms");
       if (timeout !== undefined && (!/^[1-9]\d*$/.test(timeout) || !Number.isSafeInteger(Number(timeout)))) usage("--timeout-ms must be a positive integer, for example 180000");
       if (!/^emulator-\d+$/.test(target)) usage("wait requires an emulator serial, for example emulator-5554");
       await waitForBootCompletion(config, target, timeout === undefined ? undefined : Number(timeout));
       return { serial: target, booted: true };
     }
     case "stop":
-      return stopEmulator(config, { serial: serial(values.serial), lease: values.lease === undefined ? undefined : leaseId(values.lease) });
+      return stopEmulator(config, { serial: serial(same("The serial", target, str("serial"), str("device"))), lease: values.lease === undefined ? undefined : leaseId(str("lease")) });
     case "delete": await deleteAvd(config, target); return { avdName: target, deleted: true };
     case "storage": await setAvdDataPartitionSize(config, target, required("storage-size")); return { avdName: target, configured: true, resized: false };
     default: return usage("Use --help");
@@ -161,14 +173,16 @@ async function lease(config: ReturnType<typeof getDefaultRuntimeConfig>, sub: st
   const shape = leaseCommands[sub as keyof typeof leaseCommands];
   const allowed: Record<string, string[]> = {
     status: [], acquire: ["purpose", "avd", "api", "form", "playstore", "port", "ttl", "wait", "boot-timeout", "window", "audio", "take-running", "reclaim", "owner", "worktree", "owner-host"],
-    check: ["lease", "serial", "avd"], renew: ["lease", "ttl"], restart: ["lease", "window", "audio", "boot-timeout"],
+    check: ["lease", "serial", "device", "avd"], renew: ["lease", "ttl"], restart: ["lease", "window", "audio", "boot-timeout"],
     release: ["lease", "stop"], recover: ["avd"], maintenance: ["require-empty"],
   };
+  if (sub === "acquire" && values.device !== undefined) usage("lease acquire takes --avd NAME for an emulator, not --device");
   for (const flag of Object.keys(values)) {
     if (!["json", "output", ...allowed[sub]].includes(flag)) usage(`--${flag} is not valid for lease ${sub}; use ${shape}`);
   }
-  const positional = sub === "maintenance" ? 1 : 0;
-  if (rest.length !== positional) usage(`Use ${shape}`);
+  const byLease = ["check", "renew", "restart", "release"].includes(sub);
+  if (sub === "acquire" && rest.length) usage("lease acquire takes no positional argument: name an AVD with --avd NAME, and say what the task will do with --purpose P");
+  if (byLease ? rest.length > 1 : rest.length !== (sub === "maintenance" ? 1 : 0)) usage(`Use ${shape}`);
   const avds = values.avd as string[] | undefined;
   const oneAvd = (): string | undefined => {
     if (avds !== undefined && avds.length > 1) usage(`--avd may be given once for lease ${sub}`);
@@ -176,11 +190,13 @@ async function lease(config: ReturnType<typeof getDefaultRuntimeConfig>, sub: st
     return avds?.[0];
   };
   const str = (flag: string) => values[flag] as string | undefined;
+  // The lease ID may also be given as the one positional argument.
+  const own = () => leaseId(same("The lease ID", rest[0], str("lease")));
   switch (sub) {
     case "status": return leaseStatus(config);
     case "acquire": {
       const purpose = str("purpose");
-      if (purpose === undefined || !purpose.trim()) usage("--purpose requires a nonblank value");
+      if (purpose === undefined || !purpose.trim()) usage("--purpose is required: say what this task will do, for example --purpose \"checkout tests\"");
       const avd = oneAvd();
       if (avd !== undefined && (values.api !== undefined || values.form !== undefined || values.playstore)) usage("--avd cannot be combined with --api, --form or --playstore");
       if ((values["take-running"] || values.reclaim) && avd === undefined) usage("--take-running and --reclaim require --avd");
@@ -204,11 +220,14 @@ async function lease(config: ReturnType<typeof getDefaultRuntimeConfig>, sub: st
     }
     case "check":
       if (avds?.some((name) => !name.trim())) usage("--avd requires a nonblank AVD name");
-      return checkLease(config, { lease: leaseId(str("lease")), serial: values.serial === undefined ? undefined : serial(str("serial")), avds });
-    case "renew": return renewLease(config, { lease: leaseId(str("lease")), ttlSeconds: duration("ttl", str("ttl")) });
+      {
+        const wanted = same("The serial", str("serial"), str("device"));
+        return checkLease(config, { lease: own(), serial: wanted === undefined ? undefined : serial(wanted), avds });
+      }
+    case "renew": return renewLease(config, { lease: own(), ttlSeconds: duration("ttl", str("ttl")) });
     case "restart":
-      return restartLease(config, { lease: leaseId(str("lease")), window: !!values.window, audio: !!values.audio, bootTimeoutSeconds: duration("boot-timeout", str("boot-timeout")) });
-    case "release": return releaseLease(config, { lease: leaseId(str("lease")), stop: !!values.stop });
+      return restartLease(config, { lease: own(), window: !!values.window, audio: !!values.audio, bootTimeoutSeconds: duration("boot-timeout", str("boot-timeout")) });
+    case "release": return releaseLease(config, { lease: own(), stop: !!values.stop });
     case "recover": {
       const avd = oneAvd();
       if (avd === undefined) usage("--avd NAME is required");
@@ -226,14 +245,16 @@ async function lease(config: ReturnType<typeof getDefaultRuntimeConfig>, sub: st
 }
 
 try {
-  const data = await main();
-  console.log(JSON.stringify({ protocolVersion: 1, ok: true, data }));
+  const { data, hinted, leased } = await main();
+  const hint = hinted === undefined ? undefined : resultHint(hinted, data, { leased: !!leased, leases: hinted === "start" && leaseSupport().supported });
+  console.log(JSON.stringify({ protocolVersion: 1, ok: true, data, ...(hint === undefined ? {} : { hint }) }));
 } catch (error) {
-  const value = error as { code?: string; message?: string; details?: unknown };
+  const value = error as { code?: string; message?: string; details?: unknown; hint?: string };
   const isUsage = value.code === "USAGE" || value.code?.startsWith("ERR_PARSE_ARGS");
+  const hint = isUsage ? usageHint(process.argv.slice(2), value.hint) : errorHint(value);
   console.log(JSON.stringify({ protocolVersion: 1, ok: false, error: {
     code: isUsage ? "USAGE" : value.code ?? "EMULATOR_ERROR",
-    message: value.message ?? String(error), ...(value.details === undefined ? {} : { details: value.details }),
+    message: value.message ?? String(error), ...(hint === undefined ? {} : { hint }), ...(value.details === undefined ? {} : { details: value.details }),
   } }));
   process.exitCode = isUsage ? 2 : 1;
 }

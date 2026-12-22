@@ -13,8 +13,8 @@ const staged = supportedMac && existsSync(resolve("helper/darwin-arm64/lease-hel
 
 const cli = resolve("dist/cli.js");
 const run = (args: string[]) => {
-  const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env: { ...process.env, ANDROID_HOME: "/nonexistent-sdk" } });
-  return { status: result.status, stderr: result.stderr, envelope: JSON.parse(result.stdout) as { ok: boolean; data?: Record<string, unknown>; error?: { code: string } } };
+  const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env: { ...process.env, ANDROID_HOME: "/nonexistent-sdk", ADB_PATH: "/nonexistent-sdk/adb" } });
+  return { status: result.status, stderr: result.stderr, envelope: JSON.parse(result.stdout) as { ok: boolean; data?: Record<string, unknown>; hint?: string; error?: { code: string; message: string; hint?: string; details?: Record<string, unknown> } } };
 };
 
 test("the packaged backend works inside a consumer's node --test run", () => {
@@ -43,13 +43,17 @@ test("malformed lease and guarded commands are usage errors", () => {
     ["lease", "renew", "--lease", "0123abcd", "--stop"], ["lease", "release"], ["lease", "recover"],
     ["lease", "recover", "--avd", "A", "--avd", "B"],
     ["lease", "maintenance"], ["lease", "maintenance", "maybe"], ["lease", "maintenance", "off", "--require-empty"],
-    ["stop", "emulator-5554"], ["stop"], ["stop", "--serial", "pixel"], ["stop", "--serial", "emulator-5554", "--lease", "nothex00"],
+    ["stop", "My_AVD"], ["stop", "emulator-5554", "--serial", "emulator-5556"], ["stop", "--serial", "emulator-5554", "--device", "emulator-5556"], ["stop"],
+    ["lease", "release", "0123abcd", "--lease", "4567cdef"], ["lease", "renew", "0123abcd", "4567cdef"], ["lease", "check", "My_AVD"],
+    ["lease", "acquire", "My_AVD", "--purpose", "p"], ["lease", "acquire", "--purpose", "p", "--device", "emulator-5554"],
+    ["lease", "acquire", "--purpose", "p", "--ttl", "3600"], ["lease", "acquire", "--purpose", "p", "--wait", "600"], ["lease", "acquire", "--purpose", "p", "--boot-timeout", "00"], ["stop", "--serial", "pixel"], ["stop", "--serial", "emulator-5554", "--lease", "nothex00"],
     ["start", "Pixel", "--mode", "warm"], ["start", "Pixel", "--serial", "emulator-5554"], ["start", "Pixel", "--lease", "short"],
     ["--json", "lease", "status", "--bogus"],
   ]) {
     const result = run(args);
     assert.equal(result.status, 2, `${args.join(" ")}: ${JSON.stringify(result.envelope)}`);
     assert.equal(result.envelope.error?.code, "USAGE", args.join(" "));
+    assert.match(result.envelope.error?.hint ?? "", /^(Use: `|Run `androperator-emulator --help`)/, args.join(" "));
     assert.equal(result.stderr, "");
   }
 });
@@ -76,4 +80,38 @@ test("--version reports the lease root, and the lease capability only where leas
   // No helper is staged beside the test build.
   assert.equal(data.capabilities.includes("lease"), false);
   assert.equal(data.leaseSchema, undefined);
+});
+
+test("a usage hint shows the shape of the command that was meant, also when options do not parse", () => {
+  const hint = (...args: string[]) => run(args).envelope.error!.hint!;
+  assert.match(hint("start", "Pixel", "--no-such-flag"), /^Use: `androperator-emulator start <name>/);
+  assert.match(hint("--json", "lease", "renew"), /^Use: `androperator-emulator lease renew --lease ID .*lease status/s);
+  assert.match(hint("lease", "extend"), /^Run `androperator-emulator --help`/);
+  assert.match(hint("nonsense"), /^Run `androperator-emulator --help`/);
+  assert.match(hint("stop", "My_AVD"), /androperator-emulator status/);
+});
+
+test("common first guesses reach the same command as the documented form", () => {
+  // Without a helper, an SDK or ADB each of these gets past its arguments and then fails.
+  for (const [guess, documented] of [
+    [["lease", "list"], ["lease", "status"]],
+    [["lease", "release", "0123abcd"], ["lease", "release", "--lease", "0123abcd"]],
+    [["lease", "renew", "0123abcd", "--ttl", "30m"], ["lease", "renew", "--lease", "0123abcd", "--ttl", "30m"]],
+    [["lease", "restart", "0123abcd"], ["lease", "restart", "--lease", "0123abcd"]],
+    [["lease", "check", "0123abcd", "--device", "emulator-9998"], ["lease", "check", "--lease", "0123abcd", "--serial", "emulator-9998"]],
+    [["stop", "emulator-9998"], ["stop", "--serial", "emulator-9998"]],
+    [["stop", "--device", "emulator-9998"], ["stop", "--serial", "emulator-9998"]],
+  ]) {
+    const [a, b] = [run(guess), run(documented)];
+    assert.equal(a.status, 1, `${guess.join(" ")}: ${JSON.stringify(a.envelope)}`);
+    assert.deepEqual(a.envelope, b.envelope, guess.join(" "));
+  }
+});
+
+test("an operation failure carries its hint beside the message, and success data stays unchanged", { skip: staged }, () => {
+  const failed = run(["lease", "status"]).envelope;
+  assert.ok(failed.error!.hint);
+  assert.deepEqual(Object.keys(failed.error!).slice(0, 3), ["code", "message", "hint"]);
+  const help = run(["--help"]);
+  assert.deepEqual([help.status, "hint" in help.envelope, "hint" in help.envelope.data!], [0, false, false]);
 });

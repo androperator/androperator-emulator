@@ -82,7 +82,9 @@ Exit codes: 0 success, 1 operation failure, 2 invalid command arguments.
 {"protocolVersion":1,"ok":true,"data":{"devices":[]}}
 ```
 
-Failures have `ok: false` and `error: {code, message, details?}` instead of `data`.
+Failures have `ok: false` and `error: {code, message, hint?, details?}` instead of `data`.
+Some successes have a `hint` beside `data`. Hints tell an agent the safe next step; programs
+should rely on `code` and `details`.
 The `--version` response identifies the package and machine protocol without SDK
 access. ADBuddy can probe this command after finding the separately installed
 executable; native discovery and installation UI are separate work.
@@ -100,6 +102,10 @@ androperator-emulator lease renew --lease 1a2b3c4d --ttl 30m
 androperator-emulator lease release --lease 1a2b3c4d --stop
 androperator-emulator lease status
 ```
+
+Durations need a unit (`90s`, `30m`, `2h`). `lease acquire --wait 15m` waits for a free
+AVD; give the command a time limit longer than `--wait` plus `--boot-timeout`, since
+stopping it during a boot leaves a lease that `lease status` still lists.
 
 Leases live in `~/.androperator/emulators`, shared by every tool on the account.
 Every lifecycle command respects them: `start`, `stop`, `create`, `delete` and
@@ -216,6 +222,7 @@ and runs unleased elsewhere; `startEmulator` accepts only allowlisted emulator
 options. Device settings are written through `pinTarget` and `writeDeviceSetting`,
 which refuse once the target changed hands or rebooted. Operation failures use
 `{code, message, details?}`; filesystem and process errors may be native Errors.
+`errorHint(error, prefix)` returns the CLI's guidance for one, naming your own command.
 Inject a `ProcessRunner` for tests or an `adb` callback for consumer logging;
 guarded operations then need `adbEndpoint`, the ADB server either one talks to.
 The library contains no Androperator compatibility or provisioning policy.

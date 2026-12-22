@@ -132,7 +132,7 @@ export async function startEmulator(config: RuntimeConfig, request: StartEmulato
   validateAvdName(request.name);
   if (request.mode !== undefined && !Object.hasOwn(ORDINARY_MODE_OPTIONS, request.mode)) fail("INVALID_ARGUMENT", `Unknown start mode ${request.mode}; use cold, quick or wipe`);
   validateCallerOptions(request.options ?? []);
-  if (request.mode !== undefined && request.lease !== undefined) fail("LEASE_OPTION_REFUSED", "--mode cannot be combined with --lease; leased restarts use lease options");
+  if (request.mode !== undefined && request.lease !== undefined) fail("LEASE_OPTION_REFUSED", "--mode cannot be combined with --lease; leased restarts use lease options; omit --mode");
   const guarded = await connect(config);
   if (guarded) {
     const result = await guarded.engine.startOrdinary(request);

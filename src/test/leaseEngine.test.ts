@@ -45,6 +45,14 @@ const hangGuest = (serial: string, how: "guest" | "offline") => {
   else emulator.offline = true;
 };
 const acquire = (request: Partial<AcquireRequest> = {}) => engine.acquire({ purpose: "test", ...request });
+/** LEASE_HELD names the holder under `holder`; `lease` in an error is always the caller's own. */
+function heldBy(error: Record<string, unknown>, lease: string | undefined, staleReason: string | null = null) {
+  const details = error.details as { lease?: string; holder: { lease: string; purpose: string; expiresInSeconds: number; staleReason: string | null } };
+  assert.ok(lease);
+  assert.deepEqual([details.lease, details.holder.lease, details.holder.purpose, details.holder.staleReason], [undefined, lease, "test", staleReason]);
+  assert.equal(typeof details.holder.expiresInSeconds, "number");
+  assert.equal((error.message as string).includes(lease), false, "the message does not hand out the holder's ID");
+}
 async function rejects(promise: Promise<unknown>, code: string): Promise<Record<string, unknown>> {
   try {
     await promise;
@@ -141,7 +149,7 @@ describe("acquire", () => {
     host.addAvd("Pixel");
     const first = await acquire({ avd: "Pixel" });
     const error = await rejects(acquire({ avd: "Pixel", waitSeconds: 25 }), "LEASE_HELD");
-    assert.equal((error.details as { lease: string }).lease, first.lease);
+    heldBy(error, first.lease);
     assert.equal(record("Pixel").id, first.lease);
   });
 
@@ -556,8 +564,10 @@ describe("boot timeout and recover", () => {
   test("a boot that registers but never completes is stopped and the lease removed", async () => {
     host.addAvd("Pixel");
     host.nextLaunch = { bootAfterMs: null };
-    await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    const error = await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
     assert.equal(records().length, 0);
+    const details = error.details as { leaseKept: boolean; log: string };
+    assert.deepEqual([details.leaseKept, details.log.includes("Pixel")], [false, true]);
     assert.deepEqual(host.kills, ["emulator-5554"]);
     assert.equal(host.signals.length, 0);
   });
@@ -566,7 +576,7 @@ describe("boot timeout and recover", () => {
     host.addAvd("Pixel");
     host.nextLaunch = { registerAfterMs: null };
     const error = await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
-    assert.equal((error.details as Record<string, unknown>).recover, true);
+    assert.deepEqual([(error.details as Record<string, unknown>).recover, (error.details as Record<string, unknown>).leaseKept], [true, true]);
     assert.equal(record("Pixel").state, "failed");
     assert.equal(host.signals.length, 0);
     await rejects(acquire({ avd: "Pixel", reclaim: true }), "LEASE_NOT_GONE");
@@ -872,7 +882,7 @@ describe("guarded ordinary commands", () => {
     const lease = await acquire({ avd: "Pixel" });
     for (const operation of ["delete", "replace"] as const) {
       const error = await rejects(engine.sdkMutation(operation, "Pixel", "/sdk/avdmanager", [operation]), "LEASE_HELD");
-      assert.equal((error.details as { lease: string }).lease, lease.lease);
+      heldBy(error, lease.lease);
     }
     assert.equal(record("Pixel").id, lease.lease);
   });
@@ -1538,6 +1548,31 @@ describe("spec audit", () => {
   });
 });
 
+describe("phase 3: what a refusal tells the caller", () => {
+  test("every refusal over a lease names its holder and never the ID as the caller's", async () => {
+    host.addAvd("Pixel");
+    const { lease, serial } = await acquire({ avd: "Pixel" });
+    const refused: Array<() => Promise<unknown>> = [
+      () => acquire({ avd: "Pixel" }), () => engine.startOrdinary({ name: "Pixel" }), () => engine.stopOrdinary({ serial }),
+      () => engine.storageEdit("Pixel", async () => {}), () => engine.checkSdkMutation("delete", "Pixel", ["delete"]),
+    ];
+    for (const call of refused) heldBy(await rejects(call(), "LEASE_HELD"), lease);
+    host.advance(2 * 3600_000);
+    heldBy(await rejects(acquire({ avd: "Pixel" }), "LEASE_HELD"), lease, "expired");
+    host.avdList = [];
+    heldBy(await rejects(engine.checkSdkMutation("delete", "Pixel", ["delete"]), "LEASE_HELD"), lease, "expired");
+  });
+
+  test("a restart that times out says the lease was kept and where the log is", async () => {
+    host.addAvd("Pixel");
+    const { lease } = await acquire({ avd: "Pixel" });
+    host.nextLaunch = { bootAfterMs: null };
+    const error = await rejects(engine.restart({ lease, bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    const details = error.details as Record<string, unknown>;
+    assert.deepEqual([details.lease, details.leaseKept, details.log], [lease, true, (record("Pixel").launch as { log: string }).log]);
+  });
+});
+
 describe("phase 3: authority checks stay with their action", () => {
   test("stop --lease with another serial refuses inside the release and keeps the lease", async () => {
     host.addAvd("Pixel");
@@ -1674,8 +1709,7 @@ describe("phase 3: guarded ordinary start", () => {
       let lease: string | undefined;
       onceRegistered(async () => { lease = (await acquire({ avd: "Pixel", takeRunning: true })).lease; });
       const error = await rejects(engine.startOrdinary({ name: "Pixel" }), "LEASE_HELD");
-      assert.ok(lease);
-      assert.equal((error.details as { lease: string }).lease, lease);
+      heldBy(error, lease);
       assert.equal(record("Pixel").id, lease, "the lease is untouched");
     });
 

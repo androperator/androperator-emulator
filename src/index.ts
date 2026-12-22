@@ -21,5 +21,6 @@ export {
   type EmulatorHandle, type PinnedTarget,
 } from "./leaseApi.js";
 export * from "./validation.js";
+export { errorHint } from "./hints.js";
 export * from "./catalog.js";
 export * from "./desktopHeadUnit.js";
