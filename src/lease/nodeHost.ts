@@ -1,7 +1,7 @@
 // The real LeaseHost: the packaged lease-helper, the ADB server, ps, lsof and the
 // Android SDK on this Mac (macOS arm64 only).
 import { findAvd } from "./names.js";
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, createReadStream, existsSync, openSync, realpathSync } from "node:fs";
 import { createServer } from "node:net";
@@ -106,16 +106,29 @@ export class NodeHost implements LeaseHost {
     return value;
   }
 
+  /** Starts the helper, or fails `LEASE_HELPER_UNAVAILABLE` (not executable, no processes
+   * left). Without an `error` listener a failed start would end the whole Node process. */
+  private async startHelper(args: string[], options: SpawnOptions) {
+    let child: ChildProcess;
+    let exited: Promise<number | null>;
+    try {
+      child = spawn(this.options.helper, args, options);
+      // Registered at spawn, so an exit (by code or signal) before anyone waits is not missed.
+      exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
+      await new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.on("error", reject); });
+    } catch (error) {
+      fail("LEASE_HELPER_UNAVAILABLE", `The lease helper could not be started: ${(error as Error).message}`);
+    }
+    return { child, exited };
+  }
+
   async withLock<T>(body: (section: LockSection) => Promise<T>): Promise<T> {
     this.options.store.ensure();
     const fd = openSync(this.options.store.lockFile, "r+");
     try {
       const timeoutMs = this.options.lockTimeoutMs ?? 120_000;
-      const child = spawn(this.options.helper, ["lock", "--fd", "3", "--timeout-ms", String(timeoutMs)], { stdio: ["ignore", "pipe", "ignore", fd] });
-      const [code, output] = await Promise.all([
-        new Promise<number | null>((resolve) => child.on("exit", (c) => resolve(c))),
-        collect(child.stdout!),
-      ]);
+      const { child, exited } = await this.startHelper(["lock", "--fd", "3", "--timeout-ms", String(timeoutMs)], { stdio: ["ignore", "pipe", "ignore", fd] });
+      const [code, output] = await Promise.all([exited, collect(child.stdout!)]);
       if (code === 1) {
         let holders: string | undefined;
         try { holders = (await run("/usr/sbin/lsof", ["-n", this.options.store.lockFile])).stdout; } catch { /* best effort */ }
@@ -128,22 +141,21 @@ export class NodeHost implements LeaseHost {
     }
   }
 
-  private handoff(command: "launch" | "hold", fd: number, program: string[], stdout: number | "pipe", env?: Record<string, string>, timeoutMs?: number) {
+  private async handoff(command: "launch" | "hold", fd: number, program: string[], stdout: number | "pipe", env?: Record<string, string>, timeoutMs?: number) {
     const limit = timeoutMs === undefined ? [] : ["--timeout-ms", String(timeoutMs)];
-    const child = spawn(this.options.helper,
+    const { child, exited } = await this.startHelper(
       [command, "--lock-fd", "3", "--report-fd", "4", "--permit-fd", "5", "--exec-error-fd", "6", ...limit, "--", ...program],
-      { stdio: ["ignore", stdout, stdout === "pipe" ? "ignore" : stdout, fd, "pipe", "pipe", "pipe"], detached: command === "launch", env: { ...process.env, ...env } });
+      { stdio: ["ignore", stdout, stdout, fd, "pipe", "pipe", "pipe"], detached: command === "launch", env: { ...process.env, ...env } });
     const stdio = child.stdio as unknown[];
     const permit = stdio[5] as Writable;
     permit.on("error", () => undefined);
-    // Registered at spawn, so an exit (by code or signal) before anyone waits is not missed.
-    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
     return {
       child,
       exited,
       report: new Lines(stdio[4] as Readable),
       execError: collect(stdio[6] as Readable),
       stdout: child.stdout ? drain(child.stdout) : { take: async () => "" },
+      stderr: child.stderr ? drain(child.stderr) : { take: async () => "" },
       grant: () => permit.end("g"),
       refuse: () => permit.end(),
     };
@@ -152,7 +164,7 @@ export class NodeHost implements LeaseHost {
   private section(fd: number): LockSection {
     const host = this;
     const held = async (program: string[], timeoutMs: number, identified?: (helper: ProcessIdentity, child: ProcessIdentity, pgid: number) => void, env?: Record<string, string>): Promise<HeldResult> => {
-      const h = this.handoff("hold", fd, program, "pipe", env, timeoutMs);
+      const h = await this.handoff("hold", fd, program, "pipe", env, timeoutMs);
       try {
         const helper = await h.report.next();
         const child = await h.report.next();
@@ -174,7 +186,7 @@ export class NodeHost implements LeaseHost {
       // survivor), so its output is already in the pipe; read what arrives promptly.
       const [exit] = await Promise.all([h.report.next(), h.exited]);
       const execError = await Promise.race([h.execError, new Promise<string>((resolve) => setTimeout(() => resolve(""), 250).unref())]);
-      const stdout = await h.stdout.take(250);
+      const [stdout, stderr] = await Promise.all([h.stdout.take(250), h.stderr.take(250)]);
       if (execError.trim()) return { ok: false, stdout: "", exitCode: 127 };
       // The helper's exit report says whether it terminated the command at its time
       // limit; the program's own exit status (which may be any number) does not.
@@ -187,7 +199,10 @@ export class NodeHost implements LeaseHost {
         const parsed = JSON.parse(line) as HeldResult;
         return { ok: parsed.ok === true, stdout: String(parsed.stdout ?? ""), exitCode: Number(parsed.exitCode ?? -1), timedOut: parsed.timedOut === true, groupSurvivors };
       } catch {
-        return { ok: h.child.exitCode === 0, stdout, exitCode: h.child.exitCode ?? -1, timedOut: false, groupSurvivors };
+        // An SDK tool prints no reply line: its exit status is the result. The device client
+        // always prints one, so without it nobody knows what the guest did.
+        if (program[1] === HELD_CLIENT) return { ok: false, stdout, exitCode: -1, timedOut: false, groupSurvivors };
+        return { ok: h.child.exitCode === 0, stdout, stderr, exitCode: h.child.exitCode ?? -1, timedOut: false, groupSurvivors };
       }
     };
     return {
@@ -197,7 +212,7 @@ export class NodeHost implements LeaseHost {
       async launch(request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome> {
         const log = openSync(request.log, "a", 0o600);
         try {
-          const h = host.handoff("launch", fd, [request.program, ...request.args], log, request.env);
+          const h = await host.handoff("launch", fd, [request.program, ...request.args], log, request.env);
           try {
             const report = await h.report.next();
             if (!report?.ok) fail("LEASE_HELPER_UNAVAILABLE", `lease-helper launch failed: ${JSON.stringify(report)}`);

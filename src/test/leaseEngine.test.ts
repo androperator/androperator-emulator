@@ -761,6 +761,15 @@ describe("engine review round 1", () => {
     assert.equal(records().length, 0);
   });
 
+  test("a settings write cut off before the guest's exit status may have applied", async () => {
+    host.addAvd("Pixel");
+    const started = await engine.startOrdinary({ name: "Pixel" });
+    const target = await engine.pinTarget({ handle: started.handle! });
+    host.heldCutOff = true;
+    const error = await rejects(engine.writeDeviceSetting(target, { namespace: "global", key: "k", value: "1" }), "ADB_QUERY_FAILED");
+    assert.equal((error.details as Record<string, unknown>).mayHaveApplied, true);
+  });
+
   test("a failing procinfo is an ADB query failure: recover reports the record kept", async () => {
     host.addAvd("Pixel");
     host.nextLaunch = { registerAfterMs: null };

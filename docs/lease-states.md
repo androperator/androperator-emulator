@@ -240,7 +240,7 @@ that reused its ID) is not writing under the lock. Recover reports such members 
 `groupMembers`; a descendant that closed the descriptor and left the group is a
 documented limit. File consistency: for `delete`, the AVD directory and its `.ini` are
 both absent or both present; for `create` and `replace`, both are present and
-parse. An idle record whose directory still runs is left for the operation's table.
+parse, or both are absent (the command failed and left nothing). An idle record whose directory still runs is left for the operation's table.
 
 ### Stop (S)
 
@@ -654,7 +654,7 @@ reused.
   start an emulator between a check and a device command in the same section.
 - An ADB command already dispatched by a killed CLI outside the package may still
   finish. Held commands keep the lock until they exit or reach their time limit.
-- A guarded settings write that times out may still take effect on the guest after
+- A guarded settings write that times out or is cut off may still take effect on the guest after
   the lock is released: closing the host connection does not cancel a command the
   guest already started. The write reports `ADB_QUERY_FAILED` with
   `details.mayHaveApplied: true`, and the caller must treat the setting as unknown.

@@ -256,7 +256,8 @@ settings writes) run under `lease-helper hold` as the package's **held device cl
   `{ok: false, timedOut: true}`, so a hung emulator or adbd never keeps the fleet
   lock held. A timed-out command is "cannot tell" for the operation that sent it
   (a timed-out `kill` is a shutdown that was not confirmed; the gone barrier
-  decides what happens next; a timed-out settings write fails `ADB_QUERY_FAILED`
+  decides what happens next; a settings write that ends without the guest's exit
+  status, at the limit or because the connection was cut, fails `ADB_QUERY_FAILED`
   with `details.mayHaveApplied: true`).
 - exits with the command's result: `{ok, stdout, exitCode}` on stdout.
 

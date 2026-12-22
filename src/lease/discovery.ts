@@ -71,7 +71,7 @@ export function discoverAvds(home: string = leaseAvdHome()): AvdInfo[] {
 /**
  * Reconcile's file check for a finished SDK writer (docs/lease-states.md, R4): a delete
  * leaves the AVD's directory and `.ini` both absent or both present; a create or
- * replace leaves both present and parseable.
+ * replace leaves both present and parseable, or, if it failed cleanly, both absent.
  */
 export function sdkFilesConsistent(record: { operation: "create" | "replace" | "delete"; name: string }, home: string = leaseAvdHome()): boolean {
   const ini = join(home, `${record.name}.ini`);
@@ -80,6 +80,7 @@ export function sdkFilesConsistent(record: { operation: "create" | "replace" | "
   const dir = pointer.path ? pointer.path : join(home, `${record.name}.avd`);
   const dirPresent = isDir(dir);
   if (record.operation === "delete") return iniPresent === dirPresent;
+  if (!iniPresent && !dirPresent) return true;
   return iniPresent && dirPresent && Object.keys(pointer).length > 0 && Object.keys(readIni(join(dir, "config.ini"))).length > 0;
 }
 

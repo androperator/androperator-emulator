@@ -49,6 +49,8 @@ export interface HeldResult {
   ok: boolean;
   stdout: string;
   exitCode: number;
+  /** Error output of an SDK command. */
+  stderr?: string;
   /** The command reached its time limit (the client's own, or the helper's). */
   timedOut?: boolean;
   /** Members still alive in the command's group after the helper's kills (normally 0). */

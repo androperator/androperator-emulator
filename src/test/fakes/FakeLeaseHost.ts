@@ -61,6 +61,7 @@ export class FakeLeaseHost implements LeaseHost {
   sdkHelperFails = false;
   /** Held shell and SDK commands reach their time limit. */
   heldTimesOut = false;
+  heldCutOff = false;
   /** `lease-helper procinfo` fails (a plain error, as a failed child process gives). */
   procinfoFails = false;
   /** The launch helper fails before reporting the launcher's identity. */
@@ -162,6 +163,7 @@ export class FakeLeaseHost implements LeaseHost {
       },
       heldShell: async (serial, command) => {
         if (this.heldTimesOut) return { ok: false, stdout: "", exitCode: -1, timedOut: true } as HeldResult;
+        if (this.heldCutOff) return { ok: false, stdout: "", exitCode: -1, timedOut: false } as HeldResult;
         const result = await this.shell(serial, command);
         return { ok: result.exitCode === 0, stdout: result.stdout, exitCode: result.exitCode };
       },

@@ -12,6 +12,9 @@ export interface ShellResult {
   exitCode: number;
 }
 
+/** A command reached its total time limit; what it had already sent may still take effect. */
+export class SocketTimeout extends Error {}
+
 class Reader {
   private buffer = Buffer.alloc(0);
   private ended = false;
@@ -79,7 +82,7 @@ function open(port: number, timeoutMs: number): Promise<{ socket: Socket; reader
   return new Promise((resolve, reject) => {
     const socket = connect({ host: "127.0.0.1", port });
     const timer = setTimeout(() => {
-      const error = new Error(`timed out after ${timeoutMs} ms`);
+      const error = new SocketTimeout(`timed out after ${timeoutMs} ms`);
       socket.destroy(error);
       reject(error);
     }, timeoutMs);
@@ -181,6 +184,6 @@ export async function consoleAvdName(consolePort: number, timeoutMs = 5_000): Pr
   });
 }
 
-export async function consoleKill(consolePort: number, timeoutMs = 5_000): Promise<void> {
+export async function consoleKill(consolePort: number, timeoutMs: number): Promise<void> {
   await consoleSession(consolePort, timeoutMs, async (send) => { await send("kill"); });
 }

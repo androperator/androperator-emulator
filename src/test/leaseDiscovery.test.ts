@@ -46,6 +46,11 @@ test("SDK file consistency", () => {
   rmSync(join(home, "Half.ini"));
   assert.equal(sdkFilesConsistent({ operation: "delete", name: "Half" }, home), false);
   assert.equal(sdkFilesConsistent({ operation: "create", name: "Half" }, home), false);
+  // A create or replace that failed without leaving anything has nothing to reconcile.
+  assert.equal(sdkFilesConsistent({ operation: "create", name: "Never" }, home), true);
+  assert.equal(sdkFilesConsistent({ operation: "replace", name: "Never" }, home), true);
+  writeFileSync(join(home, "Pointer.ini"), `path=${join(home, "Pointer.avd")}\n`);
+  assert.equal(sdkFilesConsistent({ operation: "create", name: "Pointer" }, home), false);
   writeAvd("Whole", "x=1\n");
   assert.equal(sdkFilesConsistent({ operation: "create", name: "Whole" }, home), true);
 });

@@ -1150,8 +1150,11 @@ export class LeaseEngine {
       }
       if (!(await s.see.inSession(target.serial, target.path, target.session, s.records).catch(() => false))) changed();
       const result = await s.lock.heldShell(target.serial, `settings put ${setting.namespace} ${setting.key} '${setting.value}'`);
-      // A timed-out write may still land on the guest after the lock is released.
-      if (result.timedOut) fail("ADB_QUERY_FAILED", `settings put timed out on ${target.serial}; the setting is unknown`, { mayHaveApplied: true });
+      // Without an exit status from the guest (timed out, or the connection was cut) the
+      // write may have landed, or may still land after the lock is released.
+      if (result.timedOut || result.exitCode === -1) {
+        fail("ADB_QUERY_FAILED", `settings put ${result.timedOut ? "timed out" : "was cut off"} on ${target.serial}; the setting is unknown`, { mayHaveApplied: true });
+      }
       if (!result.ok) fail("ADB_QUERY_FAILED", `settings put failed on ${target.serial}`, { exitCode: result.exitCode });
       return { serial: target.serial, ...setting };
     });
