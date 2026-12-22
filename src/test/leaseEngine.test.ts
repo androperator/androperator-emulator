@@ -1566,6 +1566,31 @@ describe("phase 3: what a refusal tells the caller", () => {
     assert.deepEqual(records(), []);
   });
 
+  test("taking over a dead holder's running emulator needs both flags, and the hint gives both", async () => {
+    host.addAvd("Pixel");
+    await acquire({ avd: "Pixel" });
+    host.advance(2 * 3600_000);
+    const stale = await rejects(acquire({ avd: "Pixel" }), "LEASE_HELD");
+    assert.match(errorHint(stale as { code: string })!, /lease acquire --avd Pixel --reclaim/);
+    const running = await rejects(acquire({ avd: "Pixel", reclaim: true }), "LEASE_RUNNING_UNLEASED");
+    assert.match(errorHint(running as { code: string })!, /lease acquire --avd Pixel --reclaim --take-running/);
+    assert.equal((await acquire({ avd: "Pixel", reclaim: true, takeRunning: true })).adopted, true);
+  });
+
+  test("a lease whose guest hangs can be ended by following the hint", async () => {
+    for (const call of [(lease: string) => engine.release({ lease }), (lease: string) => engine.startOrdinary({ name: "Pixel", lease })]) {
+      host.addAvd("Pixel");
+      host.runEmulator("Pixel", 5556);
+      const { lease, serial } = await acquire({ avd: "Pixel", takeRunning: true });
+      hangGuest(serial, "guest");
+      const error = await rejects(call(lease), "LEASE_BOOT_UNCONFIRMED");
+      assert.equal((error.details as { lease: string }).lease, lease);
+      assert.ok(errorHint(error as { code: string })!.includes(`lease release --lease ${lease} --stop`));
+      assert.equal((await engine.release({ lease, stop: true })).stopped, true);
+      host.emulators = []; host.processes = []; host.avdList = [];
+    }
+  });
+
   test("recover on another holder's live lease is told to leave it", async () => {
     host.addAvd("Pixel");
     await acquire({ avd: "Pixel" });

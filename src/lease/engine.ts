@@ -170,8 +170,8 @@ export class LeaseEngine {
       replaced = stored;
     } else if (record?.kind === "lease") {
       const stale = s.staleReason(record);
-      if (stale === null) return { kind: "held", failure: failure("LEASE_HELD", `${avd.name} is leased`, { holder: this.holder(s, record), retryable: true }) };
-      if (!request.reclaim) return { kind: "held", failure: failure("LEASE_HELD", `${avd.name} has a stale lease (${stale})`, { holder: this.holder(s, record), retryable: true }) };
+      if (stale === null) return { kind: "held", failure: failure("LEASE_HELD", `${avd.name} is leased`, { avd: record.avd, holder: this.holder(s, record), retryable: true }) };
+      if (!request.reclaim) return { kind: "held", failure: failure("LEASE_HELD", `${avd.name} has a stale lease (${stale})`, { avd: record.avd, holder: this.holder(s, record), retryable: true }) };
       if (record.endpoint !== this.host.endpoint.key) return { kind: "blocked", failure: failure("LEASE_ENDPOINT_MISMATCH", `${avd.name}'s stale lease uses another ADB server`, { recorded: record.endpoint }) };
       if (record.state === "stopping") {
         if (!(await s.finishStopping(stored))) return { kind: "blocked", failure: failure("LEASE_NOT_GONE", `${avd.name}'s stopping emulator is not confirmed gone`, { avd: avd.name, recover: true }) };
@@ -189,7 +189,7 @@ export class LeaseEngine {
       if (state === "own-unregistered") return { kind: "blocked", failure: failure("LEASE_NOT_GONE", `${avd.name}'s stale launch is alive but never registered`, { avd: avd.name, recover: true }) };
       if (running) {
         if (listed.length === 0) return { kind: "skipped", failure: failure("LEASE_HELD", `${avd.name} is starting or stopping`, { retryable: true }) };
-        if (!request.takeRunning) return { kind: "blocked", failure: failure("LEASE_RUNNING_UNLEASED", `${avd.name} is running without a lease`) };
+        if (!request.takeRunning) return { kind: "blocked", failure: failure("LEASE_RUNNING_UNLEASED", `${avd.name} is running without a lease`, { avd: avd.name, reclaiming: true }) };
         if (!portOk(listed[0].serial)) return { kind: "blocked", failure: failure("LEASE_PORT_BUSY", `${avd.name} runs on ${listed[0].serial}`, { serial: listed[0].serial }) };
         return { kind: "adopt", serial: listed[0].serial, replaced: stored };
       }
@@ -203,7 +203,7 @@ export class LeaseEngine {
     if (running) {
       if (listed.length === 0) return { kind: "skipped", failure: failure("LEASE_RUNNING_UNLEASED", `${avd.name} is starting or stopping`, { retryable: true }) };
       if (request.avd === undefined) return { kind: "skipped", failure: failure("LEASE_RUNNING_UNLEASED", `${avd.name} runs unleased`, { retryable: true }) };
-      if (!request.takeRunning) return { kind: "blocked", failure: failure("LEASE_RUNNING_UNLEASED", `${avd.name} is running without a lease`) };
+      if (!request.takeRunning) return { kind: "blocked", failure: failure("LEASE_RUNNING_UNLEASED", `${avd.name} is running without a lease`, { avd: avd.name }) };
       if (!portOk(listed[0].serial)) return { kind: "blocked", failure: failure("LEASE_PORT_BUSY", `${avd.name} runs on ${listed[0].serial}`, { serial: listed[0].serial }) };
       return { kind: "adopt", serial: listed[0].serial, replaced };
     }
@@ -501,6 +501,16 @@ export class LeaseEngine {
     return stored as StoredRecord & { record: LeaseRecord };
   }
 
+  /** The state of the caller's own lease; a failure to tell names that lease. */
+  private async ownState(s: Section, record: LeaseRecord): Promise<DeviceState> {
+    try {
+      return await s.deviceState(record);
+    } catch (error) {
+      if (isFailure(error)) fail(error.code, error.message, { ...error.details, lease: record.id });
+      throw error;
+    }
+  }
+
   private expiry(record: LeaseRecord) {
     return { expiresAt: record.expiresAt, expiresInSeconds: Math.floor((Date.parse(record.expiresAt) - this.host.now()) / 1000) };
   }
@@ -587,7 +597,7 @@ export class LeaseEngine {
     }
     let state: DeviceState;
     if (request.stop) ({ stored, state } = await this.stopClassify(s, stored));
-    else state = await s.deviceState(record);
+    else state = await this.ownState(s, record);
     if (stored.record.state === "stopping" && state !== "ours") {
       // Marked by stopClassify: finish through F.
       if (!(await s.finishStopping(stored))) notGone(stored);
@@ -923,7 +933,7 @@ export class LeaseEngine {
       const stored = s.of(avd.path).records[0];
       const record = stored?.record;
       let replaced: StoredRecord | undefined;
-      if (record?.kind === "lease") fail("LEASE_HELD", `${avd.name} is leased`, { holder: this.holder(s, record) });
+      if (record?.kind === "lease") fail("LEASE_HELD", `${avd.name} is leased`, { avd: record.avd, holder: this.holder(s, record) });
       if (record?.kind === "idle") {
         if (await s.inRecordedSession(record)) {
           s.remove(stored);
@@ -1028,7 +1038,7 @@ export class LeaseEngine {
       this.conflictCheck(s, path);
       const stored = s.of(path).records[0];
       const record = stored?.record;
-      if (record?.kind === "lease") fail("LEASE_HELD", `${name} was leased while this start waited`, { holder: this.holder(s, record) });
+      if (record?.kind === "lease") fail("LEASE_HELD", `${name} was leased while this start waited`, { avd: record.avd, holder: this.holder(s, record) });
       if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} was reserved while this start waited`, { avd: name, record: record.id });
       if (!(await stillOurs(s))) fail("EMULATOR_START_FAILED", `${serial} no longer runs the emulator this start selected`, { serial });
       if (record?.kind === "idle" && (await s.inRecordedSession(record))) s.remove(stored);
@@ -1058,7 +1068,7 @@ export class LeaseEngine {
       this.conflictCheck(s, record.path);
       const avd = findAvd(avds, request.name);
       if (!avd || avd.path !== record.path) fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.avd}, not ${request.name}`, { lease: record.id, avd: record.avd });
-      const state = await s.deviceState(record);
+      const state = await this.ownState(s, record);
       if (state === "ours" && record.state === "ready") return { existing: record.serial };
       // A boot under way, by another start of this lease, is not a launch that failed to register.
       if (state === "ours" || state === "own-registered" || (state === "own-unregistered" && record.state === "booting")) {
@@ -1093,7 +1103,7 @@ export class LeaseEngine {
       this.conflictCheck(s, path);
       const stored = s.of(path).records[0];
       const record = stored?.record;
-      if (record?.kind === "lease") fail("LEASE_HELD", `${record.avd} is leased`, { holder: this.holder(s, record) });
+      if (record?.kind === "lease") fail("LEASE_HELD", `${record.avd} is leased`, { avd: record.avd, holder: this.holder(s, record) });
       if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${record.avd} is reserved`, { avd: record.avd, record: record.id });
       // Identify the serving process without a guest read; refuse before writing if we cannot.
       const process = await s.see.emulatorProcess(request.serial, path, s.records);
@@ -1125,7 +1135,7 @@ export class LeaseEngine {
       await this.reconcile(s, avd.path);
       this.conflictCheck(s, avd.path);
       const record = s.of(avd.path).records[0]?.record;
-      if (record?.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { holder: this.holder(s, record) });
+      if (record?.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { avd: record.avd, holder: this.holder(s, record) });
       if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} is reserved`, { avd: name, record: record.id });
       if (await s.see.isRunning(avd.path, s.records)) fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
       await edit(avd.path);
@@ -1163,7 +1173,7 @@ export class LeaseEngine {
       const corrupt = s.fleet.corrupt.find((c) => sameName(c.name, name));
       if (corrupt) fail("LEASE_CORRUPT_RECORD", `A corrupt record is filed under ${name}: ${corrupt.reason}`, { file: corrupt.file });
       const orphan = s.fleet.records.find((r) => sameName(r.name, name) || sameName(r.record.avd, name));
-      if (orphan?.record.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { holder: this.holder(s, orphan.record) });
+      if (orphan?.record.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { avd: orphan.record.avd, holder: this.holder(s, orphan.record) });
       if (orphan) fail("LEASE_RESERVED", `${name} has a record`, { avd: name, record: orphan.record.id, recover: true });
       // An emulator of that name may still run (deleted while running, or another AVD home).
       s.see.refresh();
@@ -1191,7 +1201,7 @@ export class LeaseEngine {
     }
     const stored = avd ? s.of(avd.path).records[0] : undefined;
     const record = stored?.record;
-    if (record?.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { holder: this.holder(s, record) });
+    if (record?.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { avd: record.avd, holder: this.holder(s, record) });
     if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} is reserved`, { avd: name, record: record.id });
     if (avd && (await s.see.isRunning(avd.path, s.records))) fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
     return { creating, path, stored };

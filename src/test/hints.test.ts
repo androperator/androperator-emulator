@@ -15,8 +15,8 @@ const entry = { kind: "lease", id: HOLDER, file: "SENTINEL", action: "kept", cod
 
 /** [code, branch, details]: one row for every branch that has a hint. */
 const HINTED: Array<[string, string, Record<string, unknown>]> = [
-  ["LEASE_HELD", "live", { holder: holder(null), retryable: true }],
-  ["LEASE_HELD", "stale", { holder: holder("expired"), retryable: true }],
+  ["LEASE_HELD", "live", { avd: "Pixel", holder: holder(null), retryable: true }],
+  ["LEASE_HELD", "stale", { avd: "Pixel", holder: holder("expired"), retryable: true }],
   ["LEASE_HELD", "transient", { retryable: true }],
   ["LEASE_HELD", "recover", { records: [{ ...entry, code: "LEASE_HELD", state: "ready" }], files: [] }],
   ["LEASE_HELD", "recover too early", { records: [{ ...entry, code: "LEASE_HELD", state: "stopping" }], files: [] }],
@@ -26,7 +26,8 @@ const HINTED: Array<[string, string, Record<string, unknown>]> = [
   ["LEASE_NOT_GONE", "recover", { records: [entry], recover: true }],
   ["LEASE_CONFLICTING_RECORDS", "recover", { records: [entry], files: [] }],
   ["LEASE_CORRUPT_RECORD", "recover", { records: [entry] }],
-  ["LEASE_RUNNING_UNLEASED", "running", {}],
+  ["LEASE_RUNNING_UNLEASED", "running", { avd: "Pixel" }],
+  ["LEASE_RUNNING_UNLEASED", "reclaiming", { avd: "Pixel", reclaiming: true }],
   ["LEASE_RUNNING_UNLEASED", "transient", { retryable: true }],
   ["LEASE_RESERVED", "reserved", { avd: "Pixel", record: "res-1" }],
   ["LEASE_NONE_AVAILABLE", "busy", { excluded: [], retryable: true }],
@@ -116,10 +117,10 @@ describe("hints", () => {
 
   test("commands that can take or destroy another task's work are suggested only where listed", () => {
     const allowed: Record<string, string[]> = {
-      "--reclaim": ["LEASE_HELD stale"],
-      "--take-running": ["LEASE_RUNNING_UNLEASED running", "start true"],
+      "--reclaim": ["LEASE_HELD stale", "LEASE_RUNNING_UNLEASED reclaiming"],
+      "--take-running": ["LEASE_RUNNING_UNLEASED reclaiming", "LEASE_RUNNING_UNLEASED running", "start true"],
       "--replace": ["ANDROID_AVD_ALREADY_EXISTS"],
-      "lease recover": ["LEASE_RESERVED reserved", "LEASE_NOT_GONE own lease", "LEASE_NOT_GONE reclaiming", "LEASE_NOT_GONE create or delete", "LEASE_COMMAND_TIMEOUT record left", "LEASE_CONFLICTING_RECORDS", "EMULATOR_START_FAILED record left"],
+      "lease recover": ["LEASE_HELD stale", "LEASE_RESERVED reserved", "LEASE_NOT_GONE own lease", "LEASE_NOT_GONE reclaiming", "LEASE_NOT_GONE create or delete", "LEASE_COMMAND_TIMEOUT record left", "LEASE_CONFLICTING_RECORDS", "EMULATOR_START_FAILED record left"],
       "lease maintenance": [],
     };
     for (const [token, ids] of Object.entries(allowed)) {
@@ -145,6 +146,27 @@ describe("hints", () => {
       assert.doesNotMatch(hint, /ADB gave/);
     }
     assert.match(errorHint({ code: "LEASE_HANDOFF_FAILED", details: { lease: L, avd: "Pixel" } })!, /once.*If it fails again.*another AVD/s);
+  });
+
+  test("a hint that says to retry or wait also says what to do when that does not help", () => {
+    const next = /\bif (it|that|this|they|the port|restart|none|yours)\b[^.;:]*\b(again|too|still|stays|fails|not|refuse[sd]?|is|are)\b/i;
+    for (const { id, hint } of all()) {
+      if (/\b(retry|retrying|once|wait for|wait with|try again)\b/i.test(hint!)) assert.match(hint!, next, `${id}: ${hint}`);
+      assert.doesNotMatch(hint!, /retry shortly|retry later/i, id);
+    }
+  });
+
+  test("a flag outside a full command is one the refused command itself accepts", () => {
+    // Only the listed failures come from a single command, whose own flags may be named bare.
+    const own: Record<string, string> = {
+      LEASE_NONE_AVAILABLE: leaseCommands.acquire, LEASE_NO_MATCHING_AVD: leaseCommands.acquire, LEASE_HANDOFF_FAILED: leaseCommands.acquire,
+      LEASE_PORT_BUSY: leaseCommands.acquire, "EMULATOR_BOOT_TIMEOUT not": leaseCommands.acquire, ANDROID_AVD_ALREADY_EXISTS: commands.create,
+    };
+    for (const { id, hint } of all()) {
+      const shape = own[id.split(" ")[0]] ?? own[id.split(" ").slice(0, 2).join(" ")] ?? "";
+      const bare = hint!.replace(new RegExp(`\\x60${CLI_NAME} [^\\x60]*\\x60`, "g"), "");
+      for (const flag of bare.match(/--[a-z-]+/g) ?? []) assert.ok(shape.includes(flag), `${id}: bare ${flag} in "${hint}"`);
+    }
   });
 
   test("success hints stay quiet when there is nothing to avoid", () => {

@@ -17,7 +17,7 @@ const checked = (value: unknown, pattern: RegExp, placeholder: string): string =
 /** The host could not be checked: ADB, `ps`, `lsof` or the AVD home, for a moment or for good. */
 const CANNOT_TELL = "Retry once in a few seconds. If it fails again, report the message to the user: a sandbox or a permission can block ps, lsof or the AVD folder. Do not restart the ADB server: other tasks share it.";
 
-const TRANSIENT = "It is starting or stopping. Retry shortly, or add `--wait 5m`.";
+const TRANSIENT = "It is starting or stopping. Retry once in a minute. If it is still in that state, use another AVD and tell the user.";
 
 /** Guidance for a failure of this package, or undefined when the message is enough. `cli` is the command prefix to name. */
 export function errorHint(error: { code?: string; details?: unknown }, cli: string = CLI_NAME): string | undefined {
@@ -29,6 +29,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
   const recover = `\`${cli} lease recover --avd ${name}\``;
   const release = `\`${cli} lease release --lease ${lease} --stop\``;
   const restart = `\`${cli} lease restart --lease ${lease}\``;
+  const acquire = (flags: string) => `\`${cli} lease acquire ${flags}--purpose P\``;
   const check = `\`${cli} lease check --lease ${lease}\``;
 
   if (Array.isArray(details.records)) return recoverHint(error.code, details.records);
@@ -37,28 +38,28 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
       if (!has("holder")) return TRANSIENT;
       const stale = (details.holder as { staleReason?: unknown } | undefined)?.staleReason;
       return stale
-        ? "This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise use another AVD. Add --reclaim only after the holder or the user confirms that work has stopped."
-        : `Another task holds this. Do not use its lease ID. For any free AVD, run \`${cli} lease acquire --purpose P\` without --avd, or add \`--wait 15m\`. Expiry alone does not free it. If the lease is your own, pass its ID to start or stop, or release it before deleting or changing the AVD.`;
+        ? `This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise use another AVD. Only after the holder or the user confirms that work has stopped, run ${acquire(`--avd ${name} --reclaim `)}, or ${recover} if that AVD was deleted.`
+        : `This is leased; \`${cli} lease status\` shows each lease's worktree and purpose. If the lease is your own, use its ID: \`${cli} start ${name} --lease ID\`, or \`${cli} lease release --lease ID\` before changing or deleting the AVD. If it is not, do not use its ID: run ${acquire("")} for any free AVD. Expiry alone does not free this one.`;
     }
     case "LEASE_RUNNING_UNLEASED":
-      return details.retryable ? TRANSIENT
-        : "Someone may be using this emulator without a lease. Use another AVD. Add --take-running only if you started this emulator, or the user confirms nobody is using it.";
+      if (details.retryable) return TRANSIENT;
+      return `Someone may be using this emulator without a lease. Use another AVD. Only if you started this emulator, or the user confirms nobody is using it, run ${acquire(`--avd ${name} ${details.reclaiming ? "--reclaim " : ""}--take-running `)}.`;
     case "LEASE_RESERVED":
-      return `Another start, stop, create or delete is working on this AVD. Retry shortly. If it stays reserved after that command has ended, ${recover} clears what it left.`;
+      return `Another start, stop, create or delete is working on this AVD. Retry once in a minute. If it stays reserved after that command has ended, ${recover} clears what it left.`;
     case "LEASE_NONE_AVAILABLE":
-      return details.retryable ? "Add `--wait 15m` to wait for one, or relax --api, --form or --playstore if the task allows."
+      return details.retryable ? `Relax --api, --form or --playstore if the task allows, or run the acquire once with --wait 15m. If that fails too, more waiting will not help: \`${cli} lease status\` shows which AVDs are stale or running without a lease. Report those to the user.`
         : "Waiting will not help: every match is blocked (details.excluded). Relax the request, or report it to the user.";
     case "LEASE_NO_MATCHING_AVD":
       return `\`${cli} lease status\` lists each AVD's name, api, form and playStore. Wear, TV and automotive AVDs are matched only with --form or --avd.`;
     case "LEASE_MAINTENANCE":
-      return "An operator has paused new leases and lifecycle changes. Check, renew and release still work. Do not turn maintenance off; retry later or ask the user.";
+      return "An operator has paused new leases and lifecycle changes. Check, renew and release still work. Do not turn maintenance off; ask the user.";
     case "LEASE_NOT_EMPTY":
-      return "Wait for these leases to be released. Do not delete record files.";
+      return `Maintenance was not turned on. \`${cli} lease status\` shows who holds these leases; ask the user whether to wait. Do not delete record files.`;
     case "EMULATOR_ALREADY_RUNNING":
-      return "Stop it first only if you started it or hold its lease. If it is starting or stopping, retry shortly.";
+      return "Stop it first only if you started it or hold its lease. Otherwise leave it alone. When it is only starting or stopping, retry once in a minute; if it is still running then, tell the user.";
     case "EMULATOR_UNKNOWN_AVD":
       return has("name")
-        ? "This emulator uses another AVD home, or its AVD was deleted. Leave it running unless you started it. If you did, retry with the ANDROID_AVD_HOME you started it with."
+        ? "This emulator uses another AVD home, or its AVD was deleted. Leave it running unless you started it. If you did, use the ANDROID_AVD_HOME you started it with."
         : "Another program registered this device with ADB. Leave it alone and use another device.";
 
     case "LEASE_NOT_FOUND":
@@ -68,23 +69,23 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "LEASE_NOT_READY":
       if (details.state === "booting") return `The command booting it has not finished. If that command was killed or timed out, run ${restart}.`;
       if (details.state === "stopping") return `Run ${release} to finish stopping it.`;
-      return `You still hold this lease. Run ${restart} to boot it again, or ${release} to give it up.`;
+      return `You still hold this lease. Run ${restart} to boot it again. If restart is refused, or you are done, run ${release}.`;
     case "LEASE_MARKER_FAILED":
-      return `You still hold this lease. Run ${restart} to boot it again, or ${release} to give it up.`;
+      return `You still hold this lease. Run ${restart} to boot it again. If restart is refused, or you are done, run ${release}.`;
     case "LEASE_WRONG_DEVICE":
       if (has("serial") || has("avd")) return "Use only the device this lease holds, given in details.";
-      return noLongerCovers(cli, lease);
+      return noLongerCovers(cli, lease, acquire(""));
     case "LEASE_MARKER_MISMATCH":
     case "LEASE_REBOOTED":
-      return noLongerCovers(cli, lease);
+      return noLongerCovers(cli, lease, acquire(""));
     case "LEASE_BOOT_UNCONFIRMED":
-      return has("lease") ? `Nothing confirms this device is yours right now. Run ${check} again. If it still fails, run ${restart}.` : undefined;
+      return has("lease") ? `Nothing confirms this device is yours right now. If you are done with it, run ${release}. Otherwise run ${check} once more; if that fails too, run ${restart}.` : undefined;
     case "LEASE_HANDOFF_FAILED":
-      return "No lease was granted. Run the acquire again once. If it fails again, acquire another AVD than details.avd with --avd.";
+      return "No lease was granted. Run the acquire again once. If it fails again, name another AVD than details.avd with --avd.";
     case "EMULATOR_BOOT_TIMEOUT":
-      if (details.leaseKept === true) return `You still hold this lease. Run \`${cli} lease restart --lease ${lease} --boot-timeout 5m\`, or ${release}. details.log has the emulator's output.`;
-      if (details.leaseKept === false) return "No lease was kept. Acquire again with `--boot-timeout 5m`. details.log has the emulator's output.";
-      return has("serial") ? `It may still be booting. Run \`${cli} wait ${serial} --timeout-ms 300000\`; do not start it again.` : undefined;
+      if (details.leaseKept === true) return `You still hold this lease. Run \`${cli} lease restart --lease ${lease} --boot-timeout 5m\` once. If that fails too, run ${release} and report details.log, the emulator's output, to the user.`;
+      if (details.leaseKept === false) return "No lease was kept. Acquire again once with --boot-timeout 5m. If that fails too, use another AVD and report details.log, the emulator's output, to the user.";
+      return has("serial") ? `It may still be booting. Run \`${cli} wait ${serial} --timeout-ms 300000\` once. If that fails too, run \`${cli} status\`. If ${serial} is not listed, its emulator is gone. If it is listed and you started it, stop it with \`${cli} stop --serial ${serial}\`. Start the AVD again once at most, then report it to the user.` : undefined;
     case "LEASE_NOT_GONE":
       if (has("name")) return leftRecord(cli, name, recover);
       if (has("lease")) return `The emulator may still be running and you still hold the lease. Run ${release}. If that fails too, wait five minutes, then run ${recover}.`;
@@ -93,14 +94,14 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "LEASE_COMMAND_TIMEOUT":
       return details.recover ? leftRecord(cli, name, recover) : undefined;
     case "LEASE_PORT_BUSY":
-      if (has("lease")) return "Retry the restart once the port is free, or release this lease and acquire without --port.";
+      if (has("lease")) return `Retry the restart once. If the port is still taken, run ${release} and acquire again without --port.`;
       if (has("port") || has("serial")) return "Omit --port unless a tool needs that exact serial.";
-      return "Every emulator port is in use. Release leases you no longer need with --stop, then retry.";
+      return "Every emulator port is in use. Release and stop the leases you no longer need, then retry. If none are yours, tell the user.";
 
     case "ADB_QUERY_FAILED":
       return `Nothing is confirmed; the message says which check failed. ${CANNOT_TELL}`;
     case "LEASE_LOCK_TIMEOUT":
-      return "Another lease command is running. Retry. Do not kill the processes in details.holders or delete the lock file.";
+      return "Another lease command is running. Retry once in a minute. If it fails again, report details.holders to the user. Do not kill those processes or delete the lock file.";
     case "LEASE_STORE_ERROR":
       return "If you run in a sandbox, allow writes to the lease folder named in the message. Do not delete or edit lease files; report this to the user if it persists.";
     case "LEASE_HELPER_UNAVAILABLE":
@@ -120,7 +121,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "EMULATOR_NOT_RUNNING":
       return `\`${cli} status\` shows running serials. A serial can change between boots.`;
     case "EMULATOR_START_FAILED":
-      return details.recover ? `This start left a record. Run ${recover} before starting it again.` : undefined;
+      return details.recover ? `This start left a record. Run ${recover}, then start it once more. If it fails again, report it to the user.` : undefined;
     case "ANDROID_AVD_ALREADY_EXISTS":
       return "Use the existing AVD or pick another name. --replace erases its data: use it only if the user asked.";
     case "ANDROID_SDK_TOOL_MISSING":
@@ -130,11 +131,12 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
   }
 }
 
-const noLongerCovers = (cli: string, lease: string) =>
-  `This lease no longer covers the running device. Stop sending it commands. Run \`${cli} lease release --lease ${lease}\`, then acquire a new lease.`;
+/** The device is someone else's now, or not the one the lease took: only another AVD is sure to work. */
+const noLongerCovers = (cli: string, lease: string, acquire: string) =>
+  `This lease no longer covers the running device. Stop sending it commands. Run \`${cli} lease release --lease ${lease}\`, then ${acquire} for any free AVD.`;
 
 const leftRecord = (cli: string, name: string, recover: string) =>
-  `Your create or delete left a record. Run ${recover}, then \`${cli} inspect ${name}\` before retrying.`;
+  `Your create or delete left a record. Run ${recover}, then \`${cli} inspect ${name}\`, then retry once. If it fails again, report it to the user.`;
 
 /** `lease recover` left something behind: running it again is rarely the answer. */
 function recoverHint(code: string | undefined, records: Array<{ code?: unknown; state?: unknown } | null>): string {
@@ -145,7 +147,7 @@ function recoverHint(code: string | undefined, records: Array<{ code?: unknown; 
       }
       return "Recover does not touch a live lease. Leave it and use another AVD.";
     case "LEASE_RESERVED":
-      return "Another command is still starting this AVD. Retry shortly, or use another AVD.";
+      return "Another command is still starting this AVD. Use another AVD, or retry once in five minutes; if it is still reserved then, tell the user.";
     case "ADB_QUERY_FAILED":
       return `Some of it could not be checked, so its record was kept. ${CANNOT_TELL}`;
     case "LEASE_ENDPOINT_MISMATCH":
@@ -164,7 +166,7 @@ export function resultHint(command: string, data: unknown, options: { leased: bo
   const serial = checked(result.serial, SERIAL, "SERIAL");
   switch (command) {
     case "lease acquire":
-      return `Use only ${serial}, and name it in every device command. Before expiresAt, run \`${cli} lease renew --lease ${lease}\`. When done, run \`${cli} lease release --lease ${lease}\` (add --stop to shut it down).`;
+      return `Use only ${serial}, and name it in every device command. Before expiresAt, run \`${cli} lease renew --lease ${lease}\`. When done, run \`${cli} lease release --lease ${lease}\`, or ${`\`${cli} lease release --lease ${lease} --stop\``} to shut the emulator down too.`;
     case "lease restart":
       return `Use ${serial} from now on; it can change on restart.`;
     case "lease check": {
