@@ -55,6 +55,7 @@ const HINTED: Array<[string, string, Record<string, unknown>]> = [
   ["EMULATOR_BOOT_TIMEOUT", "kept", { lease: L, avd: "Pixel", leaseKept: true, log: "/l" }],
   ["EMULATOR_BOOT_TIMEOUT", "not kept", { lease: L, avd: "Pixel", leaseKept: false, log: "/l" }],
   ["EMULATOR_BOOT_TIMEOUT", "unleased", { serial: "emulator-5554" }],
+  ["EMULATOR_BOOT_TIMEOUT", "record left", { lease: L, avd: "Pixel", leaseKept: true, log: "/l", recover: true }],
   ["LEASE_NOT_GONE", "own lease", { lease: L, avd: "Pixel", recover: true }],
   ["LEASE_NOT_GONE", "reclaiming", { avd: "Pixel", recover: true }],
   ["LEASE_NOT_GONE", "create or delete", { name: "Pixel", recover: true }],
@@ -70,6 +71,9 @@ const HINTED: Array<[string, string, Record<string, unknown>]> = [
   ["LEASE_CONFLICTING_RECORDS", "", { avd: "Pixel", files: [] }],
   ["EMULATOR_NOT_FOUND", "", { name: "Pixel" }], ["EMULATOR_NOT_RUNNING", "", { serial: "emulator-5554" }],
   ["EMULATOR_START_FAILED", "record left", { avd: "Pixel", recover: true }],
+  ["EMULATOR_START_FAILED", "exited", { avd: "Pixel", log: "/l", exited: true }],
+  ["EMULATOR_START_FAILED", "exited, lease kept", { lease: L, avd: "Pixel", leaseKept: true, log: "/l", exited: true }],
+  ["EMULATOR_START_FAILED", "exited, record left", { lease: L, avd: "Pixel", leaseKept: true, log: "/l", exited: true, recover: true }],
   ["ANDROID_AVD_ALREADY_EXISTS", "", { name: "Pixel" }], ["ANDROID_SDK_TOOL_MISSING", "", {}],
 ];
 
@@ -128,7 +132,7 @@ describe("hints", () => {
       "--reclaim": ["LEASE_HELD stale", "LEASE_HELD phone stale", "LEASE_RUNNING_UNLEASED reclaiming"],
       "--take-running": ["LEASE_REBOOTED", "LEASE_RUNNING_UNLEASED reclaiming", "LEASE_RUNNING_UNLEASED running", "start true"],
       "--replace": ["ANDROID_AVD_ALREADY_EXISTS"],
-      "lease recover": ["LEASE_HELD stale", "LEASE_RESERVED reserved", "LEASE_NOT_GONE own lease", "LEASE_NOT_GONE reclaiming", "LEASE_NOT_GONE create or delete", "LEASE_COMMAND_TIMEOUT record left", "LEASE_CONFLICTING_RECORDS", "EMULATOR_START_FAILED record left"],
+      "lease recover": ["LEASE_HELD stale", "LEASE_RESERVED reserved", "LEASE_NOT_GONE own lease", "LEASE_NOT_GONE reclaiming", "LEASE_NOT_GONE create or delete", "LEASE_COMMAND_TIMEOUT record left", "LEASE_CONFLICTING_RECORDS", "EMULATOR_START_FAILED record left", "EMULATOR_START_FAILED exited, record left", "EMULATOR_BOOT_TIMEOUT record left"],
       "lease maintenance": [], "lease hold --": [], unhold: [],
     };
     for (const [token, ids] of Object.entries(allowed)) {

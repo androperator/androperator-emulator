@@ -5,7 +5,8 @@ flags, result fields, error codes, capability semantics and the library API that
 consumers (Androperator, ADBuddy, Action Launcher Redux) build on. The behavior
 behind each command is defined in [lease-states.md](lease-states.md). Changes to
 anything here are protocol changes and need a version bump of `leaseSchema` or the
-package's `protocolVersion`.
+package's `protocolVersion`, except that a result or an error's `details` can gain
+fields: consumers must ignore the ones they do not know.
 
 ## Platforms and capability
 
@@ -136,9 +137,10 @@ lease's `holder` fields as in `lease status`. Data of `unhold`: `{phone, removed
 
 ### `lease check --lease ID [--serial S] [--avd NAME ...]`
 
-Data: `{lease, avd, serial, expiresAt, expiresInSeconds}`. `--avd` may be repeated;
-it matches the recorded name or any alias. Exit 0 only when the lease holds the
-device right now. For a phone lease: `{lease, phone, model, serial, transports,
+Data: `{lease, avd, serial, bootId, expiresAt, expiresInSeconds}`. `--avd` may be
+repeated; it matches the recorded name or any alias. Exit 0 only when the lease holds the
+device right now. `bootId` (since 0.4.1) is the guest's boot ID, so a long run can tell
+that its holder restarted the emulator; loading a snapshot can bring an old ID back. For a phone lease: `{lease, phone, model, serial, transports,
 expiresAt, expiresInSeconds}`.
 
 ### `lease renew --lease ID [--ttl D]`
@@ -194,7 +196,13 @@ is today's boot; `quick` is new).
 
 `EMULATOR_BOOT_TIMEOUT` for a lease has `details` `{lease, avd, leaseKept, log}`:
 `leaseKept` says whether the caller still holds the lease, and `log` is the emulator's
-output.
+output. For an ordinary start it has `{serial, log}`; `log` is absent when the call did
+not launch the emulator.
+
+An emulator that exits during its boot fails `EMULATOR_START_FAILED` within a few
+seconds (since 0.4.1), with `details.exited` true and `{avd, log}`, plus `{lease,
+leaseKept}` for a lease. In both errors `details.recover` is true when the start left a
+record that only `lease recover --avd` clears; run it before another start.
 
 ## Error codes
 

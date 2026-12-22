@@ -93,6 +93,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "LEASE_HANDOFF_FAILED":
       return "No lease was granted. Run the acquire again once. If it fails again, name another AVD than details.avd with --avd.";
     case "EMULATOR_BOOT_TIMEOUT":
+      if (details.recover) return leftBoot(recover);
       if (details.leaseKept === true) return `You still hold this lease. Run \`${cli} lease restart --lease ${lease} --boot-timeout 5m\` once. If that fails too, run ${release} and report details.log, the emulator's output, to the user.`;
       if (details.leaseKept === false) return "No lease was kept. Acquire again once with --boot-timeout 5m. If that fails too, use another AVD and report details.log, the emulator's output, to the user.";
       return has("serial") ? `It may still be booting. Run \`${cli} wait ${serial} --timeout-ms 300000\` once. If that fails too and if you started it, run \`${cli} stop --serial ${serial}\`, then start the AVD again once. If it still does not boot, or you did not start it, leave it and report it to the user.` : undefined;
@@ -139,7 +140,11 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "EMULATOR_NOT_RUNNING":
       return `\`${cli} status\` shows running serials. A serial can change between boots.`;
     case "EMULATOR_START_FAILED":
-      return details.recover ? `This start left a record. Run ${recover}, then start it once more. If it fails again, report it to the user.` : undefined;
+      if (details.recover) return leftBoot(recover);
+      if (details.exited !== true) return undefined;
+      return details.leaseKept === true
+        ? `Read details.log, the emulator's output, for the cause. You still hold this lease. Run ${restart} once. If that fails too, run ${release} and report the cause to the user.`
+        : "Read details.log, the emulator's output, for the cause. Nothing was left behind, so you can start it once more. If it exits again, use another AVD and report the cause to the user.";
     case "ANDROID_AVD_ALREADY_EXISTS":
       return "Use the existing AVD or pick another name. --replace erases its data: use it only if the user asked.";
     case "ANDROID_SDK_TOOL_MISSING":
@@ -155,6 +160,10 @@ const noLongerCovers = (cli: string, lease: string, acquire: string) =>
 
 const leftRecord = (cli: string, name: string, recover: string) =>
   `Your create or delete left a record. Run ${recover}, then \`${cli} inspect ${name}\`, then retry once. If it fails again, report it to the user.`;
+
+/** A launch that never registered: restart and release refuse its record, and only recover clears it. */
+const leftBoot = (recover: string) =>
+  `This start left a record. Read details.log, the emulator's output, for the cause. Run ${recover}, then start it once more. If it fails again, report the cause to the user.`;
 
 /** `lease recover` left something behind: running it again is rarely the answer. */
 function recoverHint(code: string | undefined, records: Array<{ code?: unknown; state?: unknown } | null>): string {

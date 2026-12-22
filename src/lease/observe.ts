@@ -239,13 +239,25 @@ export class Observation {
     return (await this.groupMembers(launch.pgid!)).length > 0;
   }
 
-  /** Own launch registered: alive, ADB lists the serial for this directory, its emulator process is in the group. "Cannot tell" throws. */
+  /**
+   * Does this process belong to the launch? The launcher itself does, whatever it runs now:
+   * `exec` keeps its PID and start time. So does a member of its group, unless the group's
+   * leader is another process: a PID is reused only once the old group is empty.
+   */
+  async ofLaunch(launch: ProcessIdentity & { pgid: number }, process: PsEntry & { identity: ProcessIdentity }): Promise<"launcher" | "member" | null> {
+    if (sameIdentity(process.identity, launch)) return "launcher";
+    if (process.pgid !== launch.pgid) return null;
+    return (await this.info(launch.pid)) === null || (await this.matches(launch)) ? "member" : null;
+  }
+
+  /** Own launch registered: alive, ADB lists the serial for this directory, its emulator process is the launch's. "Cannot tell" throws. */
   async ownLaunchRegistered(record: LeaseFileRecord & { serial: string; launch: Launch | null }, records: LeaseFileRecord[]): Promise<boolean> {
     const launch = record.launch;
     if (!(await this.ownLaunchAlive(launch))) return false;
     if (!(await this.listedFor(record.path)).some((entry) => entry.serial === record.serial)) return false;
     const process = await this.emulatorProcess(record.serial, record.path, records);
-    if (process.pgid !== launch!.pgid) return false;
+    const relation = await this.ofLaunch(launch as ProcessIdentity & { pgid: number }, process);
+    if (relation !== "member") return relation === "launcher";
     const info = await this.info(process.pid);
     return info !== null && info !== "uninspectable" && info.path === launch!.qemu.path;
   }

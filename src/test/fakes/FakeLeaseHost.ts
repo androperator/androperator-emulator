@@ -51,6 +51,10 @@ export interface LaunchScript {
   /** Clock ms after launch at which it reports boot completed; null never. */
   bootAfterMs?: number | null;
   survivesKill?: boolean;
+  /** The launcher replaces itself with this program (as `exec` does), keeping its PID and start time. */
+  execInPlace?: string;
+  /** Clock ms after launch at which every process of the launch has exited. */
+  exitAfterMs?: number;
 }
 
 const QEMU = "/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless";
@@ -233,14 +237,19 @@ export class FakeLeaseHost implements LeaseHost {
         if (script.execFails) { this.kill(launcher.pid); return { kind: "exec-failed", errno: 2 }; }
         const avd = request.args[request.args.indexOf("-avd") + 1];
         const port = Number(request.args[request.args.indexOf("-port") + 1]);
-        const qemuPath = request.args.includes("-no-window") ? QEMU : QEMU_WINDOWED;
-        const qemu = this.spawnProcess(`${qemuPath} -avd ${avd} -port ${port} ${request.args.slice(4).join(" ")}`, qemuPath, launcher.pgid);
+        const qemuPath = script.execInPlace ?? (request.args.includes("-no-window") ? QEMU : QEMU_WINDOWED);
+        if (script.execInPlace) Object.assign(launcher, { path: qemuPath, args: `${qemuPath} ${request.args.join(" ")}` });
+        const qemu = script.execInPlace ? launcher : this.spawnProcess(`${qemuPath} -avd ${avd} -port ${port} ${request.args.slice(4).join(" ")}`, qemuPath, launcher.pgid);
         const emulator: FakeEmulator = { serial: `emulator-${port}`, avd, process: qemu, bootId: this.newBootId(), listed: false, booted: false, guestOk: true, marker: null, survivesKill: !!script.survivesKill, settings: {} };
         this.emulators.push(emulator);
         const register = script.registerAfterMs === undefined ? 3_000 : script.registerAfterMs;
         const booted = script.bootAfterMs === undefined ? 9_000 : script.bootAfterMs;
         if (register !== null) this.at(register, () => { emulator.listed = true; });
         if (booted !== null) this.at(booted, () => { emulator.booted = true; });
+        if (script.exitAfterMs !== undefined) this.at(script.exitAfterMs, () => {
+          this.emulators = this.emulators.filter((e) => e !== emulator);
+          this.processes = this.processes.filter((p) => p.pgid !== launcher.pgid);
+        });
         return { kind: "possibly-launched" };
       },
     };

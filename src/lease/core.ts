@@ -164,20 +164,21 @@ export class Section {
 
   // --- the gone barrier -----------------------------------------------------
 
-  async goneOnce(record: LeaseFileRecord, waivers: { containment?: boolean; leaderGone?: boolean } = {}): Promise<boolean> {
+  /** One check of the barrier. `unproven`: nothing is left to see, but a process may have left the launch's group; waiting cannot change that. */
+  async goneOnce(record: LeaseFileRecord, waivers: { containment?: boolean; leaderGone?: boolean } = {}): Promise<"gone" | "not-yet" | "unproven"> {
     this.see.refresh();
-    if (await this.see.isRunning(record.path, this.records)) return false;
+    if (await this.see.isRunning(record.path, this.records)) return "not-yet";
     const launch = "launch" in record ? (record.launch as Launch | null) : null;
-    if (launch === null || launch.phase === "intent" || launch.phase === "exec-failed") return true;
-    if (!(await this.see.launchCurrent(launch))) return true;
+    if (launch === null || launch.phase === "intent" || launch.phase === "exec-failed") return "gone";
+    if (!(await this.see.launchCurrent(launch))) return "gone";
     if (await this.see.ownLaunchAlive(launch)) {
       const leaderAlive = await this.see.matches({ pid: launch.pid!, startSec: launch.startSec!, startUsec: launch.startUsec! });
-      if (!(waivers.leaderGone && !leaderAlive)) return false;
+      if (!(waivers.leaderGone && !leaderAlive)) return "not-yet";
     }
     if ((launch.phase === "granted" || launch.phase === "possibly-launched") && !launch.registered && !waivers.containment) {
-      return this.containment.covers(launch, (path) => this.host.sha256(path));
+      return (await this.containment.covers(launch, (path) => this.host.sha256(path))) ? "gone" : "unproven";
     }
-    return true;
+    return "gone";
   }
 
   async gone(record: LeaseFileRecord, boundMs = BARRIER_MS, waivers: { containment?: boolean; leaderGone?: boolean } = {}): Promise<boolean> {
@@ -185,7 +186,8 @@ export class Section {
     for (;;) {
       // "Cannot tell" while an emulator shuts down (its console closing) is not gone yet.
       try {
-        if (await this.goneOnce(record, waivers)) return true;
+        const now = await this.goneOnce(record, waivers);
+        if (now !== "not-yet") return now === "gone";
       } catch (error) {
         if (!isFailure(error, "ADB_QUERY_FAILED")) throw error;
       }
@@ -277,7 +279,7 @@ export class Section {
     for (const stored of [...this.of(path).records]) {
       const record = stored.record;
       if (record.kind === "ordinary" && (record.state === "booting" || record.state === "failed")) {
-        if (await this.see.ownLaunchRegistered(record, this.records) || await this.goneOnce(record)) this.remove(stored);
+        if (await this.see.ownLaunchRegistered(record, this.records) || await this.goneOnce(record) === "gone") this.remove(stored);
       } else if (record.kind === "ordinary" && record.state === "stopping") {
         // Reconcile checks the barrier once, without waiting under the lock.
         if (await this.finishStopping(stored, 0)) this.remove(this.find(record.id) ?? stored);

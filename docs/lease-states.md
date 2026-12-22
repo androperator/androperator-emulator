@@ -160,9 +160,15 @@ process identity, or the recorded process group has a live member.
 **Own launch registered** (one predicate, used for the `launch.registered` flag,
 `own-registered`, R1, pinned-target issue and the starter's wait): own launch
 alive, ADB lists the record's serial, `emu avd name` on it resolves to the
-directory, and the serial's emulator process is a member of the recorded process
-group and its executable (from `lease-helper procinfo`, as a realpath) is
-`launch.qemu.path`.
+directory, and the serial's emulator process is one of these:
+
+- The recorded launcher process itself (the same PID and start time), whatever
+  program it runs now. `exec` keeps both, so a launcher that replaced itself with
+  an emulator at another path, as ADBuddy's named emulators do, is still this launch.
+- A member of the recorded process group whose executable (from `lease-helper
+  procinfo`, as a realpath) is `launch.qemu.path`, unless the recorded PID now
+  belongs to another process. A PID is not reused while its group has members, so
+  that would mean the group ended and its ID was reused.
 
 **Device state** of a record, the first that applies:
 
@@ -218,7 +224,8 @@ and 3: its identities are void after a host reboot, and item 1 alone decides.
 
 Operations wait for the barrier with a bound (30 s unless stated), rechecking every
 second inside the same lock section; on timeout they keep the record and fail
-`LEASE_NOT_GONE`.
+`LEASE_NOT_GONE`. When only item 3 fails they do not wait, because waiting cannot
+change it.
 
 ## Shared steps
 
@@ -325,6 +332,14 @@ generation, evaluate "own launch registered" and, if it holds, set
 Continue until `sys.boot_completed=1` (lease starts) or registration (ordinary
 starts), up to the boot timeout (default 180 s).
 
+**An emulator that exits ends the wait early.** Every poll also checks whether own
+launch is alive. When two polls in a row find that it is not, a lock section
+checks it again and that the directory is not running. If both hold, the launch has
+exited: a lease start or registration wait continues as a boot timeout does, with
+the errors below. Otherwise, or when anything cannot be read, the wait goes on. An
+ordinary start that is waiting for its registered emulator to boot holds no record, and
+only fails.
+
 ## Operations
 
 "Refuse" means the operation fails with the named error and changes nothing. Every
@@ -400,7 +415,10 @@ that session, and fails `LEASE_HANDOFF_FAILED`; otherwise the lease is marked
 operation fails `LEASE_EXPIRED` with `details {lease, serial}`; the holder renews it
 (as Python).
 
-**Boot timeout** (continuation section; require the same lease ID and generation).
+**Boot timeout or exit** (continuation section; require the same lease ID and
+generation). An exit fails `EMULATOR_START_FAILED` with `details.exited = true` where
+this section says `EMULATOR_BOOT_TIMEOUT`. An exit never frees an AVD by itself: a
+descendant can leave the launch's group unseen, so the gone barrier still decides.
 If the record is no longer `booting`, another operation has taken over: a
 `stopping` record is finished with F (removed only if the barrier passes, else
 kept), a `failed` record is left alone, and the operation fails
@@ -428,7 +446,7 @@ serial while the session's process still runs); the marker equals the lease ID
 (`LEASE_MARKER_MISMATCH`); the boot ID, read after the marker, equals the session's
 (`LEASE_REBOOTED`); and, sampled after the last device read, the lease has not
 expired (`LEASE_EXPIRED`). A marker or boot ID that cannot be read is a hung guest:
-`LEASE_BOOT_UNCONFIRMED`, which only the holder can fix, with `lease restart`. Returns `{lease, avd, serial, expiresAt}`.
+`LEASE_BOOT_UNCONFIRMED`, which only the holder can fix, with `lease restart`. Returns `{lease, avd, serial, bootId, expiresAt}`.
 *Deviation: `--serial` became optional and `--avd` was added.*
 
 ### `lease renew --lease ID [--ttl D]`
@@ -590,7 +608,7 @@ start with maintenance off.
 | any other record | any | refuse `LEASE_RESERVED` |
 | none | ADB lists it | return the existing serial with `started: false` after the boot wait below |
 | none | running, ADB does not list it | refuse `EMULATOR_ALREADY_RUNNING` ("starting or stopping; retry") |
-| none | not running | allocate a port, write `ordinary/booting`, launch, wait unlocked for registration. Then (continuation section): if the record is still the same generation and still `ordinary/booting`, remove it; if it is the same generation but another operation marked it `stopping`, finish it with F (remove it only if the barrier passes) and fail `EMULATOR_START_FAILED` (`details.recover = true` when kept); if it is gone, succeed only if own launch is registered by the launch handle's identity. Boot completion is awaited after that. Registration timeout (continuation section, same generation, and still `ordinary/booting`; a record another operation marked `stopping` is finished with F and removed only if the barrier passes): `own-registered`: S, then remove (if the barrier fails, the record stays `ordinary/stopping`); `foreign`, or `absent` with the barrier passing: remove; otherwise mark `ordinary/failed` and keep it. Fail `EMULATOR_START_FAILED` (`details.recover = true` when kept). |
+| none | not running | allocate a port, write `ordinary/booting`, launch, wait unlocked for registration. Then (continuation section): if the record is still the same generation and still `ordinary/booting`, remove it; if it is the same generation but another operation marked it `stopping`, finish it with F (remove it only if the barrier passes) and fail `EMULATOR_START_FAILED` (`details.recover = true` when kept); if it is gone, succeed only if own launch is registered by the launch handle's identity. Boot completion is awaited after that. Registration timeout (continuation section, same generation, and still `ordinary/booting`; a record another operation marked `stopping` is finished with F and removed only if the barrier passes): `own-registered`: S, then remove (if the barrier fails, the record stays `ordinary/stopping`); `foreign`, or `absent` with the barrier passing: remove; otherwise mark `ordinary/failed` and keep it. An emulator that exits before it registers is handled the same way, with `details.exited = true`. Fail `EMULATOR_START_FAILED` (`details.recover = true` when kept). |
 
 A start waits for boot unlocked and holding no record, whether it launched the emulator
 or found it running. It then decides in a section, by the directory's records: a conflict
@@ -773,8 +791,9 @@ unless the owner asks them to. Phone leases and holds apply on this Mac only.
   that survives SIGKILL, such as one in an uninterruptible kernel wait, is reported
   in `groupSurvivors` and also keeps the inherited lock. Each keeps the lock until it exits;
   `details.holders` on `LEASE_LOCK_TIMEOUT` names it for the operator.
-- A process group ID can be reused after its leader exits; `own-registered` also
-  requires the serial's emulator process in that group, and recover reports, rather
+- A process group ID can be reused after its group ends; `own-registered` also
+  requires the serial's emulator process in that group and that the leader's PID has not
+  gone to another process, and recover reports, rather
   than trusts, group members once the leader identity is gone.
 
 ## Deviations from the Python reference
