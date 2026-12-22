@@ -70,13 +70,14 @@ Data: `{root, endpoint, maintenance, avds: [...], orphans: [...]}`. Each AVD ent
 | `api` | integer or null |
 | `form` | `phone`, `fold`, `tablet`, `wear`, `tv`, `auto` |
 | `playStore` | boolean |
-| `serial` | string or null |
+| `serial` | string or null: where the AVD runs now; if ADB does not list it, the serial its live record holds, unless another emulator is there |
 | `state` | `free`, `leased`, `idle`, `stale`, `stopping`, `reserved`, `corrupt`, `unleased-running` |
 | `holder` | null, or `{lease, kind, recordState, owner, purpose, expiresAt, expiresInSeconds, staleReason, note, heldAs}`; `heldAs` is the AVD name the record is filed under (an alias of `name` or `name` itself); fields that do not apply to the record's kind are null |
 | `recordFiles` | string[]: every record file of the directory (more than one in a conflict) |
 
 `orphans` lists records whose `path` is no current AVD's directory and whose filed
-name resolves to no AVD, with the same `holder` and `recordFiles` fields.
+name resolves to no AVD, with the same `holder` and `recordFiles` fields, and corrupt
+record files whose filed name resolves to no AVD, with a null `holder`.
 
 ### `lease acquire`
 
@@ -149,7 +150,8 @@ is today's boot; `quick` is new).
 ## Error codes
 
 Existing codes are unchanged. When the host cannot tell (ADB, `ps` or `lsof` failed,
-or a device could not be identified), operations fail with the existing
+a device could not be identified, or the AVD home or an AVD in it exists but could
+not be read), operations fail with the existing
 `ADB_QUERY_FAILED`. New codes:
 
 | Code | Meaning |
@@ -256,7 +258,8 @@ settings writes) run under `lease-helper hold` as the package's **held device cl
   `{ok: false, timedOut: true}`, so a hung emulator or adbd never keeps the fleet
   lock held. A timed-out command is "cannot tell" for the operation that sent it
   (a timed-out `kill` is a shutdown that was not confirmed; the gone barrier
-  decides what happens next; a timed-out settings write fails `ADB_QUERY_FAILED`
+  decides what happens next; a settings write that ends without the guest's exit
+  status, at the limit or because the connection was cut, fails `ADB_QUERY_FAILED`
   with `details.mayHaveApplied: true`).
 - exits with the command's result: `{ok, stdout, exitCode}` on stdout.
 
@@ -269,7 +272,7 @@ are not used for held commands or for anything else inside a lock section.
 
 Every observation a lock section makes has a total time limit, so a wedged guest,
 adbd, console or host tool cannot keep the lock held: ADB server queries
-(`host:devices-l`) 10 s, guest shell commands (boot ID reads, marker writes,
+(`host:devices`) 10 s, guest shell commands (boot ID reads, marker writes,
 read-backs and compare-and-delete) 15 s, console `avd name` 5 s, and `ps`, `lsof`,
 `sysctl` and `lease-helper procinfo` 10 s each. Guest and server commands use the
 package's own ADB socket client against the record's endpoint, not

@@ -31,7 +31,7 @@ keeps today's unleased behavior, and `lease` commands fail with
 | Boot ID | `/proc/sys/kernel/random/boot_id` read from the guest. It changes on every guest boot but is restored by a snapshot load. |
 | Session | `{serial, bootId, process}`: a boot ID together with the identity of the emulator process serving the serial. A device is in a recorded session only when the serial lists the directory, the boot ID read from it matches, **and** its emulator process matches the recorded identity. The process identity rules out a snapshot restore of the same boot ID in another process. |
 | Marker | `/data/local/tmp/androperator-lease` on the guest, holding the lease ID. Written with read-back, removed with an on-device compare-and-delete. |
-| Cannot tell | ADB or `ps`/`lsof` failed or reached its time limit, or a device or process could not be identified. Unless a rule says otherwise, an operation that cannot tell fails `ADB_QUERY_FAILED` and changes nothing. |
+| Cannot tell | ADB or `ps`/`lsof` failed or reached its time limit, a device or process could not be identified, or AVD files exist but could not be read. Unless a rule says otherwise, an operation that cannot tell fails `ADB_QUERY_FAILED` and changes nothing. |
 | Endpoint | The ADB server a record's device actions go through, normalized (see [lease-protocol.md](lease-protocol.md#adb-endpoint)). |
 | Held command | A command run under `lease-helper hold`, so the fleet lock stays held until it and its descendants exit, even if Node dies. Every held command has a time limit the helper enforces (see [lease-protocol.md](lease-protocol.md#held-commands)): at the limit it terminates the command's process group, so a hung command does not keep the lock (see [Documented limits](#documented-limits) for the exceptions). Device commands are held commands run through the package's held device client, which also exits on its own at a shorter per-command limit; a timed-out device command is "cannot tell". |
 | Continuation section | A lock section that completes an operation already under way: registration bookkeeping, finalize, boot timeout. |
@@ -108,7 +108,7 @@ never none. An unreadable `leases/` directory is an error, never an empty fleet.
    record exists for its directory after [reconcile](#reconcile).
 6. A record is removed only after the gone barrier, except:
    - an `idle` record replaced by its successor (a handoff, or a guarded ordinary
-     start returning that running emulator);
+     start returning the AVD's running emulator);
    - discarding ownership of a [foreign](#classifications) emulator (never for a
      `stopping` record);
    - removing an ordinary or lease record whose own launch is registered, once
@@ -146,7 +146,12 @@ failure is an error ("cannot tell"), never "not running". An emulator ADB lists 
 cannot identify (its console does not answer `avd name`) makes every directory
 "cannot tell". An emulator whose console answers with a name that resolves to no
 AVD on this host is identified: it runs no local directory, so it makes no
-directory "cannot tell" and counts only toward orphans of that name.
+directory "cannot tell" and counts only toward orphans of that name. A listed serial
+without a working console is identified as **no emulator** (another program that
+registers with ADB under such a name, for example DroidSim) when exactly one process
+listens on its ADB port (console port + 1), `ps` shows that process, and it is neither
+QEMU nor runs an AVD. It runs no directory, its port stays taken, and `stop` and pins on
+it refuse `EMULATOR_UNKNOWN_AVD`.
 
 **Own launch alive** (a record whose launch reached `identified` and whose
 `hostBoot` equals the current host boot): the recorded PID matches the recorded
@@ -172,7 +177,10 @@ group and its executable (from `lease-helper procinfo`, as a realpath) is
 A record whose launch is alive and `launch.registered` is true but is not
 registered right now (ADB does not list its serial, for example while the ADB server
 restarts) is "cannot tell": the operation fails `ADB_QUERY_FAILED` and changes
-nothing. Exceptions: for a `stopping` record, F sends no `kill` and goes to the
+nothing. The same holds for a record with a session whose serial ADB does not list
+while the session's emulator process still runs (a handed-off or adopted emulator has
+no launch to go by), and when the process serving a listed serial cannot be
+identified. Exceptions: for a `stopping` record, F sends no `kill` and goes to the
 gone barrier; boot timeout and `lease recover` handle it as their tables say.
 
 So a recorded session that rebooted (a new boot ID in the same process) or was
@@ -240,7 +248,8 @@ that reused its ID) is not writing under the lock. Recover reports such members 
 `groupMembers`; a descendant that closed the descriptor and left the group is a
 documented limit. File consistency: for `delete`, the AVD directory and its `.ini` are
 both absent or both present; for `create` and `replace`, both are present and
-parse. An idle record whose directory still runs is left for the operation's table.
+parse, or both are absent (the command failed and left nothing). When the `.ini` is
+absent, the directory is the record's `path`, or the default one. An idle record whose directory still runs is left for the operation's table.
 
 ### Stop (S)
 
@@ -445,7 +454,8 @@ A failed barrier keeps the record (as `stopping` when S or F marked it) and fail
 port rule (excluding this record); a pinned lease fails `LEASE_PORT_BUSY`
 (stopped, lease kept) rather than move; otherwise allocate. Reset to `booting` with
 a new launch generation (`session`, `stoppingSince`, `note`, `replaces` cleared), launch, wait
-and finalize. A failed relaunch marks the lease `failed` and keeps it.
+and finalize. A failed relaunch marks the lease `failed` and keeps it. Caller options are
+checked and the launch (binaries and their hashes) is prepared before anything is stopped.
 
 ### `lease release --lease ID [--stop]`
 
@@ -494,7 +504,9 @@ Preconditions, per record: a `lease` record with no stale reason is skipped
 (`LEASE_HELD`); an `ordinary/booting` record before its `deadline` (boot timeout plus
 60 s) is skipped (`LEASE_RESERVED`); an `sdk/writing` record whose writer is not gone
 by R4's condition is skipped (`LEASE_NOT_GONE`); a corrupt record is skipped
-(`LEASE_CORRUPT_RECORD` with its file path; the operator inspects and deletes it).
+(`LEASE_CORRUPT_RECORD` with its file path; the operator inspects and deletes it); any
+other record made through another ADB endpoint is skipped (`LEASE_ENDPOINT_MISMATCH`),
+because this server's device list says nothing about its emulator.
 Skipped records are left untouched and the other records are still processed. No
 records before reconcile: `LEASE_NOT_FOUND`. Records reconcile removed are reported
 with `action: "removed"`; if none remain, recover succeeds.
@@ -572,7 +584,7 @@ start with maintenance off.
 | conflict, corrupt | any | refuse `LEASE_CONFLICTING_RECORDS` / `LEASE_CORRUPT_RECORD` |
 | `lease` (any state) | any | refuse `LEASE_HELD` (use `start NAME --lease ID`) |
 | `idle` | the device is in its session | return that serial with `started: false`, and remove the idle record (the emulator is now in unleased use) |
-| `idle` (left by reconcile) | otherwise | treat as "none"; the idle record is removed after the successor is written |
+| `idle` (left by reconcile) | otherwise | treat as "none"; the idle record is removed after the successor is written, or before the serial of an emulator from a later boot is returned |
 | any other record | any | refuse `LEASE_RESERVED` |
 | none | ADB lists it | return the existing serial with `started: false` |
 | none | running, ADB does not list it | refuse `EMULATOR_ALREADY_RUNNING` ("starting or stopping; retry") |
@@ -582,8 +594,11 @@ start with maintenance off.
 for expiry, endpoint and conflict, and only when the lease's directory is the
 directory of `NAME` (else `LEASE_WRONG_DEVICE`): if its device state is `ours`, it
 returns the lease's serial with `started: false`; if it is `absent`, it is `lease
-restart`; any other state refuses as `lease restart` would, or `LEASE_NOT_READY`
-for `ours`/`own-registered` records that are not `ready`. The restart uses lease
+restart`; any other state refuses as `lease restart` would, or, changing nothing,
+`LEASE_NOT_READY` for `ours`/`own-registered` records that are not `ready` (a `stopping`
+one included) and for a `booting` record whose launch has not registered yet (another
+start of this lease may be waiting for it; if none is, `lease restart` acts on it). The
+decision and the relaunch happen in one lock section. The restart uses lease
 options (`-no-snapshot`, headless). `--mode` is refused with `--lease`
 (`LEASE_OPTION_REFUSED`; a leased wipe is not offered), and `--headless` is accepted
 and changes nothing; `lease restart --window` gives a window.
@@ -619,8 +634,11 @@ Only these `avdmanager` operations write `sdk` records.
 | any, running | refuse `EMULATOR_ALREADY_RUNNING` |
 | none or `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command with a 120 s limit (the record stores helper and child identities and process group before permission), wait for `hold` to exit (the writer is then gone by R4's condition; if the exit report names `groupSurvivors`, keep the record for R4 and recover rather than removing it), reconcile files, and remove the record if they are consistent; if not, keep it for `lease recover` to report. A command that reached its limit (the helper terminated its group) fails `LEASE_COMMAND_TIMEOUT` after the same file check. If Node dies, the record stays until R4 or `lease recover` proves the writer gone. |
 
-`create` also checks the new name: an existing record or AVD with that name, or a
-directory another AVD uses, refuses.
+`create` also checks the new name: an existing record or AVD with that name refuses.
+`create` and `replace` write `<avd home>/<name>.avd`, whatever an existing `.ini` says, and
+`replace` deletes what is there. If that directory (symlinks resolved) is not the AVD's own,
+both refuse when another AVD, a record or a running emulator uses it, and neither accepts a
+path argument.
 
 ### Storage edits
 
@@ -645,7 +663,8 @@ expired; unleased: the directory still has no record and no record of any direct
 rechecks that the handle's launch process identity still matches), and the device
 is in the pinned session. Then the write runs as a held command through the held
 device client. Any mismatch refuses `LEASE_TARGET_CHANGED`, and the target is not
-reused.
+reused. If the device cannot be read, the write fails `ADB_QUERY_FAILED`, nothing is sent and
+the target stays valid.
 
 ## Documented limits
 
@@ -654,7 +673,7 @@ reused.
   start an emulator between a check and a device command in the same section.
 - An ADB command already dispatched by a killed CLI outside the package may still
   finish. Held commands keep the lock until they exit or reach their time limit.
-- A guarded settings write that times out may still take effect on the guest after
+- A guarded settings write that times out or is cut off may still take effect on the guest after
   the lock is released: closing the host connection does not cancel a command the
   guest already started. The write reports `ADB_QUERY_FAILED` with
   `details.mayHaveApplied: true`, and the caller must treat the setting as unknown.

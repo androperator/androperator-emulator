@@ -4,6 +4,7 @@
 //   node scripts/containment-check.mjs --avd NAME --port 5580 [--sdk PATH] [--boot-timeout-s 240]
 //     [--emulator-arg ARG ...]   extra launcher options, e.g. --emulator-arg -crash-report-mode
 //                                --emulator-arg disabled (recorded in the result)
+//     [--exact-options]          use only the --emulator-arg options (a managed start's exact list)
 //
 // Launches the SDK emulator launcher through `lease-helper launch` for a stopped AVD
 // the caller is entitled to use, samples the process table until the guest boots,
@@ -40,7 +41,10 @@ const launcher = join(sdk, 'emulator', 'emulator');
 const adb = join(sdk, 'platform-tools', 'adb');
 const helper = resolve('build', 'lease-helper');
 const extraArgs = process.argv.flatMap((argument, index) => (process.argv[index - 1] === '--emulator-arg' ? [argument] : []));
-const launchArgv = [launcher, '-avd', avd, '-port', String(port), '-no-window', '-no-audio', '-no-snapshot', '-no-boot-anim', '-read-only', ...extraArgs];
+// --exact-options: the --emulator-arg list is the whole option list, as a managed start passes it.
+const launchArgv = process.argv.includes('--exact-options')
+  ? [launcher, '-avd', avd, '-port', String(port), ...extraArgs]
+  : [launcher, '-avd', avd, '-port', String(port), '-no-window', '-no-audio', '-no-snapshot', '-no-boot-anim', '-read-only', ...extraArgs];
 const serial = `emulator-${port}`;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');

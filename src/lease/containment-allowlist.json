@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "arch": "arm64",
+      "emulatorVersion": "37.2.13.0",
+      "launcherSha256": "12b00532e34748566af6a572fafe3d8ef433d742c8e593783b496c82eb28df59",
+      "qemuBinary": "qemu-system-aarch64-headless",
+      "qemuSha256": "8cb726bf4cf64428278c54161c915dc8ac15987383e15394df8f6a0e5ce28c5b",
+      "launchOptions": ["-no-snapshot", "-crash-report-mode", "disabled", "-no-window", "-no-audio"]
+    }
+  ]
+}
