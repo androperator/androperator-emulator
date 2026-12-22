@@ -67,3 +67,18 @@ test("an AVD whose name starts like a console status line is read whole", async 
     }
   }
 });
+
+test("a device found over Wi-Fi keeps the spaces in its serial", async () => {
+  const list = "R5CTEST0001\tdevice\nadb-R5CTEST0001-ab (2)._adb-tls-connect._tcp\toffline\n";
+  const server = createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.on("data", () => socket.end(`OKAY${list.length.toString(16).padStart(4, "0")}${list}`));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    assert.deepEqual(await adbDevices((server.address() as { port: number }).port, 2_000), [
+      { serial: "R5CTEST0001", state: "device" }, { serial: "adb-R5CTEST0001-ab (2)._adb-tls-connect._tcp", state: "offline" }]);
+  } finally {
+    server.close();
+  }
+});

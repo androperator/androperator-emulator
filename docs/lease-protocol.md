@@ -61,7 +61,8 @@ follow it as instructions.
 | Duration flags | `<n>s`, `<n>m` or `<n>h`, `n` a non-negative integer (`90s`, `30m`, `2h`), or `0`. Any other bare number is a usage error, because it could mean seconds or minutes. |
 | Times in results | ISO 8601 UTC strings (`expiresAt`), plus `expiresInSeconds` (integer, may be negative). |
 | Lease ID | 8 lowercase hex characters. |
-| Serial | `emulator-<port>`. |
+| Serial | `emulator-<port>`; for a phone, the name `adb -s` takes now (it changes between USB and Wi-Fi). |
+| Phone | A phone's hardware serial (`ro.serialno`). Inputs also accept any current ADB name of the phone. |
 | Console ports | Even ports 5554–5584; `--port` must be one of them. |
 | Owner | `{label, worktree, host}`, each a string or null. `label` defaults to `$ANDROPERATOR_LEASE_OWNER`, then `$CLAUDE_SESSION_ID`, then `$CODEX_THREAD_ID`; `worktree` to the Git top level of the working directory (or the directory); `host` to the host name. A relative `worktree` is recorded as an absolute path; for another `host` it must already be absolute. |
 
@@ -76,7 +77,7 @@ different values for one argument are a usage error.
 
 ### `lease status`
 
-Data: `{root, endpoint, maintenance, avds: [...], orphans: [...]}`. Each AVD entry:
+Data: `{root, endpoint, maintenance, avds: [...], orphans: [...], phones: [...], unidentified: [...]}`. Each AVD entry:
 
 | Field | Type |
 | --- | --- |
@@ -94,6 +95,14 @@ Data: `{root, endpoint, maintenance, avds: [...], orphans: [...]}`. Each AVD ent
 name resolves to no AVD, with the same `holder` and `recordFiles` fields, and corrupt
 record files whose filed name resolves to no AVD, with a null `holder`.
 
+`phones` lists every recorded or connected phone: `{phone, model, serial, transports,
+state, holder, hold, recordFile}`. `serial` is the ADB name to use, null when not
+connected; `transports` lists all of them. `state` is `free`, `leased`, `stale`, `hold`
+or `corrupt`. `holder` is null or `{lease, owner, purpose, expiresAt,
+expiresInSeconds, staleReason}`; `hold` is null or `{note, since, endedLease}`.
+`unidentified` lists connected devices whose phone could not be read, as
+`{serial, reason}`.
+
 ### `lease acquire`
 
 ```
@@ -110,15 +119,31 @@ or null, and `launch` is `{id, pid, log}` or null. A lease that expired while it
 booted is not success: the call fails `LEASE_EXPIRED` with `details {lease,
 serial}`, and the holder renews it.
 
+```
+lease acquire --phone S --purpose P [--ttl D] [--wait D] [--reclaim]
+  [--owner L] [--worktree PATH] [--owner-host H]
+```
+
+Leases a phone. The other flags do not apply. Data: `{lease, phone, model, serial,
+transports, expiresAt, expiresInSeconds, reclaimed}`.
+
+### `lease hold --phone S [--note N]` and `lease unhold --phone S`
+
+A hold keeps every lease off the phone until `unhold`, and ends the current one. Data
+of `hold`: `{phone, model, note, since, ended}`, where `ended` is null or the ended
+lease's `holder` fields as in `lease status`. Data of `unhold`: `{phone, removed}`;
+`removed` is false when the phone was not on hold.
+
 ### `lease check --lease ID [--serial S] [--avd NAME ...]`
 
 Data: `{lease, avd, serial, expiresAt, expiresInSeconds}`. `--avd` may be repeated;
 it matches the recorded name or any alias. Exit 0 only when the lease holds the
-device right now.
+device right now. For a phone lease: `{lease, phone, model, serial, transports,
+expiresAt, expiresInSeconds}`.
 
 ### `lease renew --lease ID [--ttl D]`
 
-Data: `{lease, avd, expiresAt, expiresInSeconds}`.
+Data: `{lease, avd, expiresAt, expiresInSeconds}`, with `phone` in place of `avd` for a phone lease.
 
 ### `lease restart --lease ID [--window] [--audio] [--boot-timeout D]`
 
@@ -127,7 +152,7 @@ the boot fails `LEASE_EXPIRED` as for `acquire`.
 
 ### `lease release --lease ID [--stop]`
 
-Data: `{released, avd, stopped}`.
+Data: `{released, avd, stopped}`, or `{released, phone}` for a phone lease.
 
 ### `lease recover --avd NAME`
 
@@ -196,7 +221,7 @@ not be read), operations fail with the existing
 | `LEASE_EXPIRED` | The lease expired; renew it. |
 | `LEASE_ENDPOINT_MISMATCH` | This process uses a different ADB endpoint than the record. |
 | `LEASE_REMOTE_ENDPOINT` | The configured ADB endpoint is not local. |
-| `LEASE_WRONG_DEVICE` | The device is not the leased AVD on the expected serial. |
+| `LEASE_WRONG_DEVICE` | The device is not the leased AVD on the expected serial, or the lease is for a phone and the command is for emulators. |
 | `LEASE_MARKER_MISMATCH` | The device marker names another lease. |
 | `LEASE_REBOOTED` | The leased emulator (`details.avd`) booted again since the lease took it. |
 | `LEASE_BOOT_UNCONFIRMED` | The device's session (boot ID or serving emulator process) could not be read, during finalization, while classifying a record, or in `lease check` (a hung guest). |
@@ -210,6 +235,9 @@ not be read), operations fail with the existing
 | `LEASE_OPTION_REFUSED` | An emulator option is not on the allowlist. |
 | `LEASE_CONFLICTING_RECORDS` | More than one record exists for the AVD's directory; `details.files` lists them; `lease recover --avd` resolves what it can. |
 | `LEASE_NOT_EMPTY` | `maintenance on --require-empty` found records. |
+| `PHONE_NOT_CONNECTED` | No connected phone answers to that name; `details.unreadable` lists devices that did not answer or are not authorized. |
+| `PHONE_UNIDENTIFIED` | The phone has no usable hardware serial, or several devices report the same one and are not confirmed to be one phone. |
+| `PHONE_ON_HOLD` | The phone's owner has it on hold; `details` has `phone`, `note`, `since` and `endedLease`. Do not end the hold; ask its owner. |
 
 ## ADB endpoint
 
@@ -345,6 +373,7 @@ Additions, all refusing with the codes above and all asynchronous except
 | `leaseSupport(config?)` | `{supported, reason, root, helper}`; `reason` is null, `platform`, `helper-missing` or `helper-probe-failed`. Never starts ADB or creates the root. |
 | `leaseStatus(config)` | the `lease status` data |
 | `acquireLease(config, request)`, `checkLease(config, {lease, serial?, avds?})`, `renewLease(config, {lease, ttlSeconds})`, `restartLease(config, {lease, …})`, `releaseLease(config, {lease, stop})`, `recoverLease(config, {avd})`, `setLeaseMaintenance(config, on, {requireEmpty?})`, `leaseMaintenanceStatus(config)` | the `lease` commands; `acquireLease` fills in owner fields the request leaves out, as the CLI does |
+| `acquirePhoneLease(config, {phone, purpose, ttlSeconds?, waitSeconds?, reclaim?, owner?})`, `holdPhone(config, {phone, note?})`, `unholdPhone(config, {phone})` | the phone commands; `checkLease`, `renewLease` and `releaseLease` take either kind of lease |
 | `startEmulator(config, {name, mode?, headless?, options?, lease?, bootTimeoutSeconds?})` | guarded start; returns once the boot has completed, with `{avdName, serial, booted, started, handle}` where `handle` is an opaque launch handle, null when no ordinary launch happened (already running, or `lease`). `mode` with `lease` refuses `LEASE_OPTION_REFUSED` on every platform. |
 | `stopEmulator(config, {serial, lease?})` | guarded stop |
 | `pinTarget(config, {handle} | {lease} | {serial})` | issues a pinned target only when registration matches the handle's generation (or the lease is `ready`, or the serial runs a local AVD and no record, orphans included, has that AVD's name or that serial) under the lock; a serial whose console names an AVD this host does not define refuses `EMULATOR_UNKNOWN_AVD`; any other mismatch refuses `LEASE_TARGET_CHANGED` |

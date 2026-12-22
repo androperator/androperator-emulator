@@ -677,6 +677,75 @@ device client. Any mismatch refuses `LEASE_TARGET_CHANGED`, and the target is no
 reused. If the device cannot be read, the write fails `ADB_QUERY_FAILED`, nothing is sent and
 the target stays valid.
 
+## Phones
+
+Physical devices are leased and held under the same fleet lock, with the same owner,
+expiry and lease IDs, but as plain records: a phone lease has no states, session,
+marker or endpoint, and the emulator operations above never read phone records
+(except `lease status` and `maintenance on --require-empty`).
+
+**What a phone lease does not do.** Leasing, holding, checking and `lease status` never
+reboot, stop, wipe or unlock a phone and never write to it: they run only `getprop`
+and one read of `boot_id`. A lease gives its holder no permission to change the
+phone's data, settings or apps; that still comes from the phone's owner.
+
+### Phone records
+
+One file per phone, `phones/<hardware serial>.json`, written atomically and validated
+as strictly as AVD records:
+
+| Kind | Fields |
+| --- | --- |
+| `phone` (a lease) | `schema`, `kind`, `id`, `phone`, `model`, `owner`, `purpose`, `acquiredAt`, `expiresAt` |
+| `hold` | `schema`, `kind`, `phone`, `model`, `note`, `createdAt`, `endedLease` |
+
+`phone` is the hardware serial (`ro.serialno`), so a phone connected over USB and
+Wi-Fi, or through a second local ADB server, is one phone. A serial must match
+`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`.
+
+### Finding a phone
+
+Phones are read before the lock is taken, never under it, so a phone that does not
+answer cannot keep other tools waiting. ADB's device list is read, then every listed
+device in state `device` except `emulator-<port>` is asked, in parallel and for at
+most 5 seconds, for its hardware serial, model, emulator properties and boot ID. A
+device whose `ro.kernel.qemu` or `ro.boot.qemu` is `1` is an emulator attached over TCP
+(phones may define these as `0`).
+
+| The name given | Result |
+| --- | --- |
+| an `emulator-<port>` serial, or a device that is an emulator | refuse `INVALID_ARGUMENT` |
+| an ADB name whose device is not in state `device` or does not answer | refuse `PHONE_NOT_CONNECTED` |
+| the hardware serial or an ADB name of one connected phone | that phone |
+| an ADB name of one phone that is also another's hardware serial | refuse `PHONE_UNIDENTIFIED` |
+| no connected phone | refuse `PHONE_NOT_CONNECTED`; `details.unreadable` lists devices that could not be read |
+
+A phone with an empty or unsupported hardware serial is refused `PHONE_UNIDENTIFIED`, and so
+is a serial reported by several devices whose boot IDs differ or cannot all be read:
+some devices share a factory serial. A phone is never picked for the caller.
+
+### Phone operations
+
+| Operation | Behavior |
+| --- | --- |
+| `lease acquire --phone S` | Free: write the lease. Live lease: `LEASE_HELD` (retryable). Stale (expired, or its owner's worktree on this host is gone): `LEASE_HELD` with the stale reason, or replaced with `--reclaim`. Hold: `PHONE_ON_HOLD`, whatever the flags. `--wait` retries `LEASE_HELD`, and a phone that disconnected since the first lookup, every 10 seconds; it reads the record only, and the phone again once the record is free. |
+| `lease check` | The lease exists and has not expired, the phone is connected, and `--serial`, if given, is one of its current names. The record is read again after the phone answered. A reboot or reconnect does not end a phone lease. |
+| `lease renew`, `lease release` | The phone need not be connected. |
+| `lease release --stop`, `lease restart`, `stop --lease`, `start --lease`, pinned targets, `lease check --avd` | refuse `LEASE_WRONG_DEVICE` |
+| `lease hold --phone S` | Writes a `hold`, which replaces a lease at once: its holder's next command fails `PHONE_ON_HOLD`. The result names the ended lease. Holding again keeps the first hold's time and ended lease, and its note unless a new one is given. |
+| `lease unhold --phone S` | Removes a hold, never a lease. The ended lease does not come back (`LEASE_NOT_FOUND`). |
+
+Hold and unhold accept a recorded phone that is not connected, by its hardware serial, and
+run during maintenance, as do check, renew and release. A corrupt phone record refuses
+`LEASE_CORRUPT_RECORD` for that phone only; `lease status` names the file, which the
+operator removes by hand. `maintenance on --require-empty` counts phone leases and corrupt
+phone records, not holds.
+
+A hold is how a phone's owner keeps agents off it. It is a request that this package
+enforces for leases, not a security control: any tool can still run `adb` against the
+phone, and any process on the account can run `unhold`. Agents must not end a hold
+unless the owner asks them to. Phone leases and holds apply on this Mac only.
+
 ## Documented limits
 
 - Outside actors (tools ignoring leases, the user) can reboot or kill an emulator.

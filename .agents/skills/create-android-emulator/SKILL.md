@@ -75,7 +75,8 @@ running; check `status` before launching again.
 On macOS on Apple silicon, lifecycle commands respect emulator leases held by
 other agents: `start`, `stop`, `create --replace`, `delete` and `storage` refuse an
 AVD that is leased (`LEASE_HELD`) or reserved (`LEASE_RESERVED`). Report the holder
-from `lease status` instead of working around the refusal.
+from `lease status` instead of working around the refusal. A phone refused
+`PHONE_ON_HOLD` is its owner's to free: never run `lease unhold` unless they ask.
 
 Existing names are refused. Reuse a suitable existing device or choose a fresh
 name. Use `create --replace` only when the user has authorized discarding that

@@ -113,7 +113,22 @@ Every lifecycle command respects them: `start`, `stop`, `create`, `delete` and
 `stop --serial S --lease ID` act as the holder. On Linux and Intel Macs the
 lifecycle commands run unleased and `lease` commands fail with
 `LEASE_UNSUPPORTED_PLATFORM`; `--version` lists the `lease` capability only where
-leases work. The full interface is in [lease protocol](docs/lease-protocol.md) and
+leases work.
+
+Phones can be leased too, always by name. A phone's hardware serial identifies it over
+USB and Wi-Fi:
+
+```sh
+androperator-emulator lease acquire --phone R5CT0000000 --purpose "camera tests" --ttl 30m
+androperator-emulator lease hold --phone R5CT0000000 --note "using it myself today"
+androperator-emulator lease unhold --phone R5CT0000000
+```
+
+`hold` keeps agents off your phone: it ends the current lease and refuses new ones until
+`unhold`. Leasing a phone only reads it, and gives no permission to change its data or
+settings. Leases and holds bind tools that use them, on this Mac; plain `adb` ignores them.
+
+The full interface is in [lease protocol](docs/lease-protocol.md) and
 the behavior in [lease states](docs/lease-states.md).
 
 ### Creation catalogs

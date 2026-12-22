@@ -119,9 +119,10 @@ export async function adbDevices(serverPort: number, timeoutMs = 10_000): Promis
     await request(socket, reader, "host:devices");
     const length = parseInt((await reader.exactly(4)).toString("ascii"), 16);
     const text = (await reader.exactly(length)).toString("utf8");
-    return text.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
-      const [serial, state] = line.split(/\s+/);
-      return { serial, state: state ?? "unknown" };
+    // `<serial>\t<state>`: a device found over Wi-Fi may have spaces in its serial.
+    return text.split("\n").filter((line) => line.trim()).map((line) => {
+      const [serial, state] = line.split("\t");
+      return { serial, state: state?.trim() || "unknown" };
     });
   } finally {
     socket.destroy();

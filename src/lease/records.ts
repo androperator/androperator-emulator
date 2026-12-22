@@ -90,6 +90,37 @@ export type SdkRecord = Base & {
 
 export type LeaseFileRecord = LeaseRecord | IdleRecord | OrdinaryRecord | SdkRecord;
 
+/** A lease on a phone. Unlike an emulator lease it has no session: a reboot or a
+ *  reconnect does not end it, and nothing is written to the phone. */
+export interface PhoneLeaseRecord {
+  schema: 2;
+  kind: "phone";
+  id: string;
+  /** The hardware serial, which also names the file. */
+  phone: string;
+  model: string | null;
+  owner: Owner;
+  purpose: string;
+  acquiredAt: string;
+  expiresAt: string;
+}
+
+export interface PhoneHoldRecord {
+  schema: 2;
+  kind: "hold";
+  phone: string;
+  model: string | null;
+  note: string | null;
+  createdAt: string;
+  /** The lease this hold ended, so that its holder learns why it is gone. */
+  endedLease: string | null;
+}
+
+export type PhoneRecord = PhoneLeaseRecord | PhoneHoldRecord;
+
+/** Hardware serials a record file can be named after. */
+export const PHONE_SERIAL = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+
 export interface CorruptRecord {
   kind: "corrupt";
   file: string;
@@ -220,13 +251,47 @@ export function withState<R extends LeaseFileRecord>(record: R | LeaseFileRecord
   return next as unknown as LeaseFileRecord;
 }
 
-/** Parses a record file's text, or explains why it is corrupt. `name` is the file's AVD name. */
-export function parseRecord(text: string, name: string, file: string): LeaseFileRecord | CorruptRecord {
+/** Runs `validate` on the record object in `text`; what it refuses is a corrupt record. */
+function parse<R>(text: string, name: string, file: string, validate: (v: Obj) => R): R | CorruptRecord {
   try {
     let parsed: unknown;
     try { parsed = JSON.parse(text); } catch { bad("not valid JSON"); }
     const v = object(parsed, "record");
     if (v.schema !== 2) bad("unknown schema");
+    return validate(v);
+  } catch (error) {
+    if (error instanceof Invalid) return { kind: "corrupt", file, name, reason: error.message };
+    throw error;
+  }
+}
+
+/** Parses a phone record file's text. `name` is the file's hardware serial. */
+export function parsePhoneRecord(text: string, name: string, file: string): PhoneRecord | CorruptRecord {
+  return parse(text, name, file, (v) => {
+    const kind = str(v.kind, "kind");
+    if (kind === "phone") {
+      exactKeys(v, ["schema", "kind", "id", "phone", "model", "owner", "purpose", "acquiredAt", "expiresAt"], "record");
+      if (!HEX8.test(str(v.id, "id"))) bad("id must be 8 lowercase hex characters");
+      owner(v.owner);
+      str(v.purpose, "purpose");
+      time(v.acquiredAt, "acquiredAt");
+      time(v.expiresAt, "expiresAt");
+    } else if (kind === "hold") {
+      exactKeys(v, ["schema", "kind", "phone", "model", "note", "createdAt", "endedLease"], "record");
+      optStr(v.note, "note");
+      time(v.createdAt, "createdAt");
+      if (v.endedLease !== null && !HEX8.test(str(v.endedLease, "endedLease"))) bad("endedLease must be a lease ID");
+    } else bad(`invalid kind ${kind}`);
+    if (!PHONE_SERIAL.test(name)) bad("invalid file name");
+    if (str(v.phone, "phone") !== name) bad(`record names ${String(v.phone)} but is filed under ${name}`);
+    optStr(v.model, "model");
+    return v as unknown as PhoneRecord;
+  });
+}
+
+/** Parses a record file's text, or explains why it is corrupt. `name` is the file's AVD name. */
+export function parseRecord(text: string, name: string, file: string): LeaseFileRecord | CorruptRecord {
+  return parse(text, name, file, (v) => {
     const kind = str(v.kind, "kind");
     const state = str(v.state, "state");
     const keys = expectedKeys(kind, state, v);
@@ -284,10 +349,7 @@ export function parseRecord(text: string, name: string, file: string): LeaseFile
       str(v.hostBoot, "hostBoot");
     }
     return v as unknown as LeaseFileRecord;
-  } catch (error) {
-    if (error instanceof Invalid) return { kind: "corrupt", file, name, reason: error.message };
-    throw error;
-  }
+  });
 }
 
 export function portOfSerial(serial: string): number | null {
