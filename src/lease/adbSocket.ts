@@ -158,7 +158,7 @@ function consoleToken(): string {
 /** `OK`, `KO`, or either with `: message`; an AVD name may start with the same letters. */
 const consoleDone = (line: string) => /^(OK|KO)(:.*)?$/.test(line.trim());
 
-async function consoleSession<T>(consolePort: number, timeoutMs: number, body: (send: (command: string) => Promise<string[]>, reader: Reader) => Promise<T>): Promise<T> {
+async function consoleSession<T>(consolePort: number, timeoutMs: number, token: string, body: (send: (command: string) => Promise<string[]>, reader: Reader) => Promise<T>): Promise<T> {
   const { socket, reader } = await open(consolePort, timeoutMs);
   try {
     await reader.lines(consoleDone);
@@ -169,7 +169,6 @@ async function consoleSession<T>(consolePort: number, timeoutMs: number, body: (
       if (last.startsWith("KO")) throw new Error(`console ${command.split(" ")[0]}: ${last}`);
       return lines.slice(0, -1);
     };
-    const token = consoleToken();
     if (token) await send(`auth ${token}`);
     return await body(send, reader);
   } finally {
@@ -177,8 +176,8 @@ async function consoleSession<T>(consolePort: number, timeoutMs: number, body: (
   }
 }
 
-export async function consoleAvdName(consolePort: number, timeoutMs = 5_000): Promise<string> {
-  return consoleSession(consolePort, timeoutMs, async (send) => {
+export async function consoleAvdName(consolePort: number, timeoutMs = 5_000, token = consoleToken()): Promise<string> {
+  return consoleSession(consolePort, timeoutMs, token, async (send) => {
     const name = (await send("avd name")).map((line) => line.trim()).find(Boolean);
     if (!name) throw new Error("the emulator console returned no AVD name");
     return name;
@@ -186,5 +185,5 @@ export async function consoleAvdName(consolePort: number, timeoutMs = 5_000): Pr
 }
 
 export async function consoleKill(consolePort: number, timeoutMs: number): Promise<void> {
-  await consoleSession(consolePort, timeoutMs, async (send) => { await send("kill"); });
+  await consoleSession(consolePort, timeoutMs, consoleToken(), async (send) => { await send("kill"); });
 }
