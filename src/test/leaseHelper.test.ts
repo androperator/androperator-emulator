@@ -566,6 +566,25 @@ describe("lease-helper", { skip: supported ? false : "the lease helper is macOS 
       }
     });
 
+    test("the survivor wait ends at its time limit even when each sleep runs long", async () => {
+      const fd = openLock();
+      await acquire(fd);
+      const hold = startHandoff(testHelper, "hold", fd, ["/bin/sh", "-c", "/bin/sleep 30 & exit 0"], { env: { ...spare, LEASE_HELPER_CLEAR_PAUSE_MS: "40" } });
+      closeSync(fd);
+      await hold.report.next();
+      const child = identity(await hold.report.next());
+      hold.grant();
+      const started = performance.now();
+      try {
+        // The limit is 5 s; 500 sleeps of 40 ms would take 20 s.
+        assert.deepEqual(await hold.report.next(9_000), { ok: true, role: "exit", code: 0, groupSurvivors: 1 });
+        assert.ok(performance.now() - started >= 4_900, "the full limit is still waited");
+        await hold.exit;
+      } finally {
+        try { process.kill(-child.pgid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    });
+
     test("a child that survives the kills is left unreaped and the helper still reports and exits", async () => {
       const fd = openLock();
       await acquire(fd);

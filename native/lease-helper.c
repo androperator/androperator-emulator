@@ -238,6 +238,23 @@ static void exec_or_report(int exec_error_fd, char **argv) {
     _exit(EXIT_EXEC_FAILED);
 }
 
+/* Every bounded wait uses the monotonic clock: counting sleeps would overrun its limit on a
+ * loaded host, where a short sleep can take several times what was asked. */
+static struct timespec deadline_after(long ms) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += ms / 1000;
+    deadline.tv_nsec += (ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    return deadline;
+}
+
+static int deadline_passed(struct timespec deadline) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec);
+}
+
 static int command_lock(int argc, char **argv) {
     long fd = -1, timeout_ms = -1;
     for (int i = 0; i < argc; i++) {
@@ -246,11 +263,7 @@ static int command_lock(int argc, char **argv) {
         else return usage("lock takes --fd N --timeout-ms T");
     }
     if (!fd_is_open(fd) || timeout_ms < 0) return usage("lock needs an open --fd and a --timeout-ms");
-    struct timespec now, deadline;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += timeout_ms / 1000;
-    deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    struct timespec deadline = deadline_after(timeout_ms);
     for (;;) {
         if (flock((int)fd, LOCK_EX | LOCK_NB) == 0) {
             pause_point("lock-acquired");
@@ -258,8 +271,7 @@ static int command_lock(int argc, char **argv) {
             return 0;
         }
         if (errno != EWOULDBLOCK && errno != EINTR) return setup_error(STDOUT_FILENO, "flock", errno);
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if (now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+        if (deadline_passed(deadline)) {
             emit(STDOUT_FILENO, "{\"ok\":false,\"error\":\"timeout\"}");
             return EXIT_TIMEOUT;
         }
@@ -319,11 +331,7 @@ static int command_launch(int argc, char **argv) {
 /* Waits up to `ms` for the child to exit, without reaping it: as a zombie it keeps its
  * PID and process group from being reused. 1 exited, 0 still running, -1 error. */
 static int wait_for(pid_t child, long ms) {
-    struct timespec now, deadline;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += ms / 1000;
-    deadline.tv_nsec += (ms % 1000) * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    struct timespec deadline = deadline_after(ms);
     for (;;) {
         siginfo_t info;
         memset(&info, 0, sizeof info);
@@ -333,8 +341,7 @@ static int wait_for(pid_t child, long ms) {
         } else if (errno != EINTR) {
             return -1;
         }
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if (now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) return 0;
+        if (deadline_passed(deadline)) return 0;
         struct timespec pause = {0, 10 * 1000000L};
         nanosleep(&pause, NULL);
     }
@@ -382,20 +389,23 @@ static int live_members(pid_t child) {
  * Returns the number of members still alive at the end. */
 static int clear_group(pid_t child) {
     int spare = 0;
+    struct timespec pause = {0, 10 * 1000000L};
 #ifdef LEASE_HELPER_TEST_HOOKS
     /* Test builds can skip the kills, standing in for members that survive SIGKILL. */
     spare = getenv("LEASE_HELPER_SPARE_GROUP") != NULL;
+    /* A loaded host can stretch each short sleep well past what was asked. */
+    const char *stretched = getenv("LEASE_HELPER_CLEAR_PAUSE_MS");
+    if (stretched) pause.tv_nsec = atol(stretched) * 1000000L;
 #endif
-    for (int i = 0; i < 500; i++) {
+    struct timespec deadline = deadline_after(5000);
+    for (;;) {
         if (!spare) killpg(child, SIGKILL);
         int left = live_members(child);
         if (left == 0) return 0;
-        struct timespec pause = {0, 10 * 1000000L};
-        nanosleep(&pause, NULL);
         /* An unreadable list counts as one survivor, so the caller keeps its record. */
-        if (i == 499) return left < 0 ? 1 : left;
+        if (deadline_passed(deadline)) return left < 0 ? 1 : left;
+        nanosleep(&pause, NULL);
     }
-    return 0;
 }
 
 /* hold: run the program as a child in its own process group. The child and all its
