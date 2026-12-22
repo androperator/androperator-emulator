@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.1] - 2026-12-23
+
+- Recognize an emulator whose window name was customized with
+  `androperator/emulator-macos-tweaks`. 0.4.0 never matched it to its launch, so the start timed out
+  and the emulator stayed blocked.
+- Report an emulator that exits while it starts within seconds, with the path of its log.
+  0.4.0 waited for the whole boot timeout.
+
 ## [0.4.0] - 2026-12-22
 
 - **Breaking:** `stop <name>` is now `stop --serial emulator-N`.
