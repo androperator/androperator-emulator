@@ -137,3 +137,20 @@ test("binary paths have their on-disk letter case, as the kernel reports them", 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("the emulator is found through PATH, and a missing one is a missing SDK tool", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lease-host-"));
+  const previous = process.env.PATH;
+  try {
+    writeFileSync(join(root, "emulator"), "#!/bin/sh\n", { mode: 0o755 });
+    process.env.PATH = root;
+    const make = (emulatorPath: string) => new NodeHost({ helper, store: new LeaseStore(join(root, "root")), endpoint: { key: "tcp:127.0.0.1:5037", port: 5037 }, emulatorPath, avds: async () => [] });
+    assert.equal(make("emulator").binaries([]).launcher, realpathSync.native(join(root, "emulator")));
+    for (const missing of ["no-such-emulator", join(root, "missing", "emulator")]) {
+      assert.throws(() => make(missing).binaries([]), (error: { code?: string }) => error.code === "ANDROID_SDK_TOOL_MISSING");
+    }
+  } finally {
+    process.env.PATH = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

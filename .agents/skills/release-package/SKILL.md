@@ -58,7 +58,8 @@ request to complete a release authorizes its PR merge and release tag push.
    packed-install example. Distinguish source-build version examples from claims
    that a new version is already published.
 4. Run `npm ci`, `npm run build`, `npm test`, and
-   `RELEASE_TAG=v<version> npm run release:pack`. The pack validator builds,
+   `RELEASE_TAG=v<version> npm run release:pack -- --with-helper` on macOS arm64
+   (a release without the lease helper is refused). The pack validator builds,
    checks contents, and probes an installed CLI and library in a temporary
    consumer. The process-cleanup test needs `ps` access; do not weaken it to
    bypass a sandbox restriction.

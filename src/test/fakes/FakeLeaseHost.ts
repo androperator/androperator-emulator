@@ -74,6 +74,11 @@ export class FakeLeaseHost implements LeaseHost {
   sdkGroupSurvivors = 0;
   /** The SDK command's helper dies without an exit report. */
   sdkNoExitReport = false;
+  /** What a held SDK command does to the AVD set, and the commands run, in order. */
+  sdkEffect: ((program: string, args: string[]) => void) | null = null;
+  sdkCommands: string[][] = [];
+  /** The SDK command exits with this status and error output. */
+  sdkExit: { exitCode: number; stderr: string } | null = null;
   /** Environments the last emulator launch and SDK command received. */
   lastLaunchEnv: Record<string, string> | undefined;
   lastSdkEnv: Record<string, string> | undefined;
@@ -189,6 +194,10 @@ export class FakeLeaseHost implements LeaseHost {
         identified({ pid: 77, startSec: 1, startUsec: 1 }, { pid: 78, startSec: 1, startUsec: 2 }, 77);
         if (this.heldTimesOut) return { ok: false, stdout: "", exitCode: -1, timedOut: true } as HeldResult;
         if (this.sdkNoExitReport) return { ok: false, stdout: "", exitCode: -1, exitReported: false } as HeldResult;
+        this.sdkCommands.push(_args);
+        if (this.sdkExit) return { ok: false, stdout: "progress", ...this.sdkExit } as HeldResult;
+        this.sdkEffect?.(_program, _args);
+        if (this.sdkExit) return { ok: false, stdout: "progress", ...(this.sdkExit as { exitCode: number; stderr: string }) } as HeldResult;
         return { ok: true, stdout: "", exitCode: 0, groupSurvivors: this.sdkGroupSurvivors } as HeldResult;
       },
       launch: async (request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome> => {

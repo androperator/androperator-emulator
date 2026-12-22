@@ -12,9 +12,20 @@ npm ci
 npm run build
 npm test
 npm pack
-npm install -g ./androperator-emulator-0.3.0.tgz
+npm install -g ./androperator-emulator-0.4.0.tgz
 androperator-emulator --version
 ```
+
+On macOS on Apple silicon, lifecycle commands need the native lease helper, which a
+plain `npm pack` leaves out; without it they refuse `LEASE_HELPER_UNAVAILABLE`. There,
+build the archive with the Xcode command-line tools installed, in place of `npm pack`:
+
+```sh
+npm run release:pack -- --with-helper ./androperator-emulator-0.4.0.tgz
+```
+
+To run `node dist/cli.js` from the checkout, stage the helper once with
+`npm run build:helper -- --stage`; `npm pack` removes it again.
 
 Install the published CLI with `npm install -g @androperator/emulator`.
 Consumers can also install the packed archive without this checkout or development
@@ -51,10 +62,16 @@ androperator-emulator create My_AVD \
   --image 'system-images;android-35;google_apis;arm64-v8a' \
   --profile pixel_7 --storage-size 12G
 androperator-emulator start My_AVD --headless
+androperator-emulator start My_AVD --mode quick
 androperator-emulator wait emulator-5554 --timeout-ms 180000
-androperator-emulator stop My_AVD
+androperator-emulator stop --serial emulator-5554
 androperator-emulator delete My_AVD
 ```
+
+`start` waits for the boot to complete and returns `{avdName, serial, booted,
+started}`; `started` is false when the AVD was already running. `--mode cold` (the
+default) skips the quickboot snapshot, `quick` loads it and `wipe` wipes user data.
+`stop` takes the emulator's serial.
 
 `--help` describes all commands. `--json` or `--output json` can appear before or
 after a command; JSON is always the default. Each invocation writes exactly one
@@ -65,10 +82,39 @@ Exit codes: 0 success, 1 operation failure, 2 invalid command arguments.
 {"protocolVersion":1,"ok":true,"data":{"devices":[]}}
 ```
 
-Failures have `ok: false` and `error: {code, message, details?}` instead of `data`.
+Failures have `ok: false` and `error: {code, message, hint?, details?}` instead of `data`.
+Some successes have a `hint` beside `data`. Hints tell an agent the safe next step; programs
+should rely on `code` and `details`.
 The `--version` response identifies the package and machine protocol without SDK
 access. ADBuddy can probe this command after finding the separately installed
 executable; native discovery and installation UI are separate work.
+
+### Emulator leases
+
+On macOS on Apple silicon, agents and tools sharing a Mac lease emulators so two of
+them never drive the same device. A lease names one AVD and its serial until it
+expires or is released:
+
+```sh
+androperator-emulator lease acquire --purpose "checkout tests" --avd My_AVD --ttl 30m
+androperator-emulator lease check --lease 1a2b3c4d --serial emulator-5554
+androperator-emulator lease renew --lease 1a2b3c4d --ttl 30m
+androperator-emulator lease release --lease 1a2b3c4d --stop
+androperator-emulator lease status
+```
+
+Durations need a unit (`90s`, `30m`, `2h`). `lease acquire --wait 15m` waits for a free
+AVD; give the command a time limit longer than `--wait` plus `--boot-timeout`, since
+stopping it during a boot leaves a lease that `lease status` still lists.
+
+Leases live in `~/.androperator/emulators`, shared by every tool on the account.
+Every lifecycle command respects them: `start`, `stop`, `create`, `delete` and
+`storage` refuse an AVD another holder leases. `start NAME --lease ID` and
+`stop --serial S --lease ID` act as the holder. On Linux and Intel Macs the
+lifecycle commands run unleased and `lease` commands fail with
+`LEASE_UNSUPPORTED_PLATFORM`; `--version` lists the `lease` capability only where
+leases work. The full interface is in [lease protocol](docs/lease-protocol.md) and
+the behavior in [lease states](docs/lease-states.md).
 
 ### Creation catalogs
 
@@ -104,8 +150,9 @@ these catalog commands.
 Create requires explicit image, hardware profile and storage capacity. Existing
 AVDs are refused unless `--replace` is supplied, which discards existing data.
 Replacement and deletion refuse running AVDs and fail closed if ADB discovery
-fails or an emulator is offline/unauthorized. These are point-in-time checks;
-callers must serialize concurrent lifecycle changes for the same AVD.
+fails or an emulator is offline/unauthorized. On macOS on Apple silicon the lease lock
+serializes these commands. Elsewhere the checks are point-in-time, and callers must
+serialize concurrent lifecycle changes for the same AVD.
 
 Installed-image detection accepts both the legacy semicolon-and-pipe table and
 the Android CLI shim's slash-separated package IDs and whitespace columns.
@@ -114,9 +161,12 @@ Downloads do not automatically accept SDK licenses. Add `--accept-licenses` to
 `download` or `create` only to authorize `sdkmanager --licenses` acceptance for
 all outstanding SDK licenses. Otherwise licenses must already be accepted.
 
-`start` waits for registration (60 seconds) and both Android boot properties
-(180 seconds). `stop` requests emulator shutdown; it does not wait for process
-exit. Launch disables snapshot loading, but does not disable snapshot saving.
+On macOS on Apple silicon, `start` waits up to 180 seconds in all for registration
+and boot, and `stop` returns once the emulator is gone (`LEASE_NOT_GONE` if that
+cannot be confirmed). Elsewhere `start` waits for registration (60 seconds) and then
+boot (180 seconds), and `stop` only requests shutdown. The default `--mode cold`
+disables snapshot loading; `--mode quick` loads the quickboot snapshot. Neither
+disables snapshot saving.
 It does not change guest developer settings.
 
 `storage <name> --storage-size 24G` updates the configured `/data` capacity only.
@@ -152,7 +202,7 @@ distribution and optional connectors. See the official
 ## Library
 
 ```js
-import { getDefaultRuntimeConfig, createAvd, listConfiguredAvds } from '@androperator/emulator';
+import { getDefaultRuntimeConfig, createAvd, startEmulator, listConfiguredAvds } from '@androperator/emulator';
 const config = getDefaultRuntimeConfig();
 await createAvd(config, {
   name: 'My_AVD',
@@ -160,34 +210,39 @@ await createAvd(config, {
   deviceProfile: 'pixel_7',
   dataPartitionSize: '12G',
 });
+const { serial } = await startEmulator(config, { name: 'My_AVD', mode: 'cold', headless: true });
 console.log(await listConfiguredAvds(config));
 ```
 
 The root export includes inspection, running discovery, installation, creation,
-storage configuration, start/stop/delete, registration/boot waits, host-tool
-checks and process/runtime contracts. `startAvd` is asynchronous and confirms
-spawn only; use the wait functions to confirm readiness. SDK operation failures
-use `{code, message, details?}`; filesystem and process errors may be native
-Errors. Inject a `ProcessRunner` for tests or an `adb` callback for consumer
-logging. The library contains no Androperator compatibility or provisioning policy.
+storage configuration, guarded start and stop, deletion, the lease API, boot
+waits, host-tool checks and process/runtime contracts. Every function that starts,
+stops or changes an emulator or AVD is guarded by leases on macOS on Apple silicon
+and runs unleased elsewhere; `startEmulator` accepts only allowlisted emulator
+options. Device settings are written through `pinTarget` and `writeDeviceSetting`,
+which refuse once the target changed hands or rebooted. Operation failures use
+`{code, message, details?}`; filesystem and process errors may be native Errors.
+`errorHint(error, prefix)` returns the CLI's guidance for one, naming your own command.
+Inject a `ProcessRunner` for tests or an `adb` callback for consumer logging;
+guarded operations then need `adbEndpoint`, the ADB server either one talks to.
+The library contains no Androperator compatibility or provisioning policy.
 
 Explicit runtime paths override defaults. CLI environment overrides are
 `ADB_PATH`, `EMULATOR_PATH`, `SDKMANAGER_PATH`, `AVDMANAGER_PATH`. Discovery checks
 `ANDROID_HOME`, `ANDROID_SDK_ROOT`, standard macOS/Linux SDK roots, then PATH.
-AVDs use `ANDROID_AVD_HOME` or `~/.android/avd`; locator `.ini` entries with
+AVDs use `ANDROID_AVD_HOME`, `ANDROID_USER_HOME/avd` or `~/.android/avd`; locator `.ini` entries with
 `path` or `path.rel` can redirect each AVD's config. Other Android home conventions
-are not yet supported. Export `ANDROID_AVD_HOME` consistently for those setups.
+are not supported. Export `ANDROID_AVD_HOME` consistently for those setups.
 
 ## Tests and releases
 
 GitHub Actions builds, tests and checks a packed installation on Linux and macOS.
 See [releasing](docs/releasing.md) for the first publication and subsequent releases.
 
-Emulator leases are in development. Their native lock and launch helper,
-[`native/lease-helper.c`](native/lease-helper.c), supports macOS on Apple silicon
-only, and nothing in the package uses it yet. On such a Mac, run
-`npm run build:helper` before `npm test` to build it and its real-process
-acceptance tests. `npm run release:pack -- --with-helper ARCHIVE` packs and checks
+Emulator leases rely on a native lock and launch helper,
+[`native/lease-helper.c`](native/lease-helper.c), for macOS on Apple silicon only.
+On such a Mac, run `npm run build:helper` before `npm test` to build it and its
+real-process acceptance tests. `npm run release:pack -- --with-helper ARCHIVE` packs and checks
 a candidate archive that includes the signed helper, and the macOS CI job uploads
 that archive. A plain `npm pack` or `npm run release:pack` never includes the helper.
 The lease behavior and machine interface are specified in

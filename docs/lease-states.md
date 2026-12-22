@@ -423,10 +423,12 @@ Refuses unless all hold, checked in this order: the record exists
 (`LEASE_NOT_READY`); `--avd`, when given, names the recorded AVD or any alias of its
 directory (`LEASE_WRONG_DEVICE`); ADB shows the directory running on the recorded
 serial, equal to `--serial` when given, and the serial's emulator process matches
-the session (`LEASE_WRONG_DEVICE`); the marker equals the lease ID
+the session (`LEASE_WRONG_DEVICE`, but `ADB_QUERY_FAILED` when ADB does not list the
+serial while the session's process still runs); the marker equals the lease ID
 (`LEASE_MARKER_MISMATCH`); the boot ID, read after the marker, equals the session's
 (`LEASE_REBOOTED`); and, sampled after the last device read, the lease has not
-expired (`LEASE_EXPIRED`). Returns `{lease, avd, serial, expiresAt}`.
+expired (`LEASE_EXPIRED`). A marker or boot ID that cannot be read is a hung guest:
+`LEASE_BOOT_UNCONFIRMED`, which only the holder can fix, with `lease restart`. Returns `{lease, avd, serial, expiresAt}`.
 *Deviation: `--serial` became optional and `--avd` was added.*
 
 ### `lease renew --lease ID [--ttl D]`
@@ -549,7 +551,7 @@ Afterwards: if any record was skipped or kept, fail with the first skip or keep
 reason (`LEASE_CONFLICTING_RECORDS` listing the files when more than one record
 remains), with `details.records` in the same shape as the success data.
 
-Residual risk, documented in the CLI help: a recorded identity can match a reused
+Residual risk: a recorded identity can match a reused
 PID only if the start time also matches to the microsecond.
 
 ### `lease status`
@@ -586,9 +588,16 @@ start with maintenance off.
 | `idle` | the device is in its session | return that serial with `started: false`, and remove the idle record (the emulator is now in unleased use) |
 | `idle` (left by reconcile) | otherwise | treat as "none"; the idle record is removed after the successor is written, or before the serial of an emulator from a later boot is returned |
 | any other record | any | refuse `LEASE_RESERVED` |
-| none | ADB lists it | return the existing serial with `started: false` |
+| none | ADB lists it | return the existing serial with `started: false` after the boot wait below |
 | none | running, ADB does not list it | refuse `EMULATOR_ALREADY_RUNNING` ("starting or stopping; retry") |
 | none | not running | allocate a port, write `ordinary/booting`, launch, wait unlocked for registration. Then (continuation section): if the record is still the same generation and still `ordinary/booting`, remove it; if it is the same generation but another operation marked it `stopping`, finish it with F (remove it only if the barrier passes) and fail `EMULATOR_START_FAILED` (`details.recover = true` when kept); if it is gone, succeed only if own launch is registered by the launch handle's identity. Boot completion is awaited after that. Registration timeout (continuation section, same generation, and still `ordinary/booting`; a record another operation marked `stopping` is finished with F and removed only if the barrier passes): `own-registered`: S, then remove (if the barrier fails, the record stays `ordinary/stopping`); `foreign`, or `absent` with the barrier passing: remove; otherwise mark `ordinary/failed` and keep it. Fail `EMULATOR_START_FAILED` (`details.recover = true` when kept). |
+
+A start waits for boot unlocked and holding no record, whether it launched the emulator
+or found it running. It then decides in a section, by the directory's records: a conflict
+or corrupt record refuses as above; a `lease` refuses `LEASE_HELD`; an `idle` record of the
+device's session is removed; any other reservation refuses `LEASE_RESERVED`. The start
+fails `EMULATOR_START_FAILED` unless the serial is still served by the emulator it
+launched or found.
 
 `start NAME --lease ID` acts on that lease, after the checks `lease restart` makes
 for expiry, endpoint and conflict, and only when the lease's directory is the
@@ -634,7 +643,9 @@ Only these `avdmanager` operations write `sdk` records.
 | any, running | refuse `EMULATOR_ALREADY_RUNNING` |
 | none or `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command with a 120 s limit (the record stores helper and child identities and process group before permission), wait for `hold` to exit (the writer is then gone by R4's condition; if the exit report names `groupSurvivors`, keep the record for R4 and recover rather than removing it), reconcile files, and remove the record if they are consistent; if not, keep it for `lease recover` to report. A command that reached its limit (the helper terminated its group) fails `LEASE_COMMAND_TIMEOUT` after the same file check. If Node dies, the record stays until R4 or `lease recover` proves the writer gone. |
 
-`create` also checks the new name: an existing record or AVD with that name refuses.
+`create` also checks the new name: an existing record or AVD with that name refuses, and so
+does a half-removed AVD (only its `.ini`, or only its directory). `delete` accepts an AVD with an
+`.ini` and no usable directory. A command that fails on an already half-removed AVD leaves no record.
 `create` and `replace` write `<avd home>/<name>.avd`, whatever an existing `.ini` says, and
 `replace` deletes what is there. If that directory (symlinks resolved) is not the AVD's own,
 both refuse when another AVD, a record or a running emulator uses it, and neither accepts a

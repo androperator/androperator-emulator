@@ -12,6 +12,12 @@ export interface RuntimeConfig {
   runner: ProcessRunner;
   /** Optional consumer ADB adapter, for diagnostics and logging. */
   adb?: (args: string[], options?: { timeoutMs?: number }) => ReturnType<ProcessRunner["run"]>;
+  /**
+   * The ADB server endpoint (`tcp:127.0.0.1:5037`, `tcp:5038`) an injected `runner` or
+   * `adb` adapter uses. Guarded operations refuse an injected runner or adapter without
+   * it; with the default runner it is resolved the way adb resolves it.
+   */
+  adbEndpoint?: string;
   deviceId?: string;
 }
 

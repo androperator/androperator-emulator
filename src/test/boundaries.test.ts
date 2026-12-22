@@ -6,7 +6,12 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { FakeProcessRunner } from "./fakes/FakeProcessRunner.js";
 import { createAvd, deleteAvd, ensureSystemImageInstalled, getDefaultRuntimeConfig,
-  inspectConfiguredAvd, setAvdDataPartitionSize, startAvd, NodeProcessRunner, isSystemImageInstalled } from "../index.js";
+  inspectConfiguredAvd, setAvdDataPartitionSize, NodeProcessRunner, isSystemImageInstalled } from "../index.js";
+import { spawnEmulator } from "../lifecycle.js";
+import { useUnleasedBackend } from "./fakes/leaseBackends.js";
+
+// These tests cover the unleased paths (Linux and Intel Macs) on every host.
+useUnleasedBackend();
 
 const image = "system-images;android-35;google_apis;arm64-v8a";
 const options = { name: "test-avd", systemImage: image, deviceProfile: "pixel_7", dataPartitionSize: "12G" };
@@ -43,7 +48,7 @@ test("inspection and storage follow the AVD locator path", async () => {
     await writeFile(join(root, "test-avd.ini"), `path=${custom}\ntarget=android-34\n`);
     await writeFile(join(custom, "config.ini"), "hw.device.name=pixel_8\n");
     assert.equal((await inspectConfiguredAvd(options.name)).deviceProfile, "pixel_8");
-    await setAvdDataPartitionSize(options.name, "24GB");
+    await setAvdDataPartitionSize(getDefaultRuntimeConfig(), options.name, "24GB");
     assert.match(await readFile(join(custom, "config.ini"), "utf8"), /disk.dataPartition.size=24G/);
     await assert.rejects(inspectConfiguredAvd("../escape"), { code: "ANDROID_AVD_CREATE_FAILED" });
   } finally {
@@ -71,7 +76,7 @@ test("process runner reports missing executables, bounded timeout and detached s
   const result = await runner.run(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { timeoutMs: 100 });
   assert.equal(result.code, null);
   assert.match(result.stderr, /timed out/);
-  await assert.rejects(startAvd(getDefaultRuntimeConfig({ runner, emulatorPath: missing }), "test-avd"), { code: "EMULATOR_START_FAILED" });
+  await assert.rejects(spawnEmulator(getDefaultRuntimeConfig({ runner, emulatorPath: missing }), "test-avd", []), { code: "EMULATOR_START_FAILED" });
 });
 
 test("CLI emits one JSON document with usage exit codes and global flag placement", () => {

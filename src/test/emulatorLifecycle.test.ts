@@ -11,12 +11,13 @@ import {
   deleteAvd,
   ensureSystemImageInstalled,
   normalizeEmulatorDataPartitionSize,
-  startAvd,
-  stopAvd,
+  spawnEmulator,
   waitForBootCompletion,
   waitForEmulatorRegistration,
 } from "../lifecycle.js";
+import { stopEmulator } from "../leaseApi.js";
 import { FakeProcessRunner } from "./fakes/FakeProcessRunner.js";
+import { blockPackagedBackend, useUnleasedBackend } from "./fakes/leaseBackends.js";
 
 async function writeAvdAtRoot(avdRoot: string, name: string, configIni: string): Promise<void> {
   await mkdir(join(avdRoot, `${name}.avd`), { recursive: true });
@@ -44,6 +45,8 @@ describe("emulator lifecycle", () => {
   let testHome: string;
 
   beforeEach(async () => {
+    // These tests cover the unleased paths (Linux and Intel Macs) on every host.
+    useUnleasedBackend();
     testHome = await mkdtemp(join(tmpdir(), "androperator-emulator-lifecycle-test-"));
     process.env.HOME = testHome;
     delete process.env.ANDROID_HOME;
@@ -52,6 +55,7 @@ describe("emulator lifecycle", () => {
   });
 
   afterEach(() => {
+    blockPackagedBackend();
     process.env.HOME = originalHome;
     restoreOptionalEnv("ANDROID_HOME", originalAndroidHome);
     restoreOptionalEnv("ANDROID_SDK_ROOT", originalAndroidSdkRoot);
@@ -204,8 +208,8 @@ describe("emulator lifecycle", () => {
             "disk.dataPartition.size=6G",
           ].join("\n")
         );
-        const configPath = join(testHome, ".android", "avd", "androperator-pixel.avd", "config.ini");
-        await chmod(configPath, 0o444);
+        // The config is written beside itself and renamed over: a read-only directory fails it.
+        await chmod(join(testHome, ".android", "avd", "androperator-pixel.avd"), 0o555);
       }
     );
     runner.queueResult({ code: 0, stdout: "deleted", stderr: "" });
@@ -225,11 +229,11 @@ describe("emulator lifecycle", () => {
     assert.deepStrictEqual(runner.calls[2].args, ["delete", "avd", "--name", "androperator-pixel"]);
   });
 
-  it("starts an AVD detached with fully ignored stdio", async () => {
+  it("spawns an unleased emulator detached with fully ignored stdio", async () => {
     const runner = new FakeProcessRunner();
     const config = getDefaultRuntimeConfig({ runner });
 
-    await startAvd(config, "androperator-pixel");
+    await spawnEmulator(config, "androperator-pixel", ["-no-snapshot-load", "-no-boot-anim"]);
 
     assert.strictEqual(runner.calls[0].command, config.emulatorPath);
     assert.deepStrictEqual(runner.calls[0].args, ["@androperator-pixel", "-no-snapshot-load", "-no-boot-anim"]);
@@ -284,13 +288,11 @@ describe("emulator lifecycle", () => {
     const runner = new FakeProcessRunner();
     runner.queueResult({ code: 0, stdout: "List of devices attached\nemulator-5554\tdevice\n", stderr: "" });
     runner.queueResult({ code: 0, stdout: "OK\nandroperator-pixel\n", stderr: "" });
-    runner.queueResult({ code: 0, stdout: "1\n", stderr: "" });
-    runner.queueResult({ code: 0, stdout: "1\n", stderr: "" });
     runner.queueResult({ code: 0, stdout: "", stderr: "" });
 
     const config = getDefaultRuntimeConfig({ runner });
-    await stopAvd(config, "androperator-pixel");
-    assert.deepStrictEqual(runner.calls[4].args, ["-s", "emulator-5554", "emu", "kill"]);
+    assert.deepStrictEqual(await stopEmulator(config, { serial: "emulator-5554" }), { avdName: "androperator-pixel", serial: "emulator-5554", stopped: true });
+    assert.deepStrictEqual(runner.calls[2].args, ["-s", "emulator-5554", "emu", "kill"]);
 
     const deleteRunner = new FakeProcessRunner();
     deleteRunner.queueResult({ code: 0, stdout: "List of devices attached\n", stderr: "" });
