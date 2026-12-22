@@ -2,11 +2,16 @@
 
 ## [0.4.1] - 2026-12-23
 
+These changes apply to macOS on Apple silicon.
+
 - Recognize an emulator whose window name was customized with
-  `androperator/emulator-macos-tweaks`. 0.4.0 never matched it to its launch, so the start timed out
-  and the emulator stayed blocked.
-- Report an emulator that exits while it starts within seconds, with the path of its log.
-  0.4.0 waited for the whole boot timeout.
+  `@androperator/emulator-macos-tweaks`. 0.4.0 never matched it to its launch, so the start
+  timed out and the emulator stayed blocked.
+- Report an emulator that exits while it starts within seconds, as `EMULATOR_START_FAILED`
+  with `details.exited` and the path of its log. 0.4.0 waited for the whole boot timeout, and
+  a leased start then failed with `EMULATOR_BOOT_TIMEOUT`.
+- Set `details.recover` whenever only `lease recover` can clear what a failed start left.
+- `lease check` returns `bootId`, so a long run can tell that its emulator restarted.
 
 ## [0.4.0] - 2026-12-22
 
