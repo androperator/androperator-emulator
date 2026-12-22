@@ -423,10 +423,12 @@ Refuses unless all hold, checked in this order: the record exists
 (`LEASE_NOT_READY`); `--avd`, when given, names the recorded AVD or any alias of its
 directory (`LEASE_WRONG_DEVICE`); ADB shows the directory running on the recorded
 serial, equal to `--serial` when given, and the serial's emulator process matches
-the session (`LEASE_WRONG_DEVICE`); the marker equals the lease ID
+the session (`LEASE_WRONG_DEVICE`, but `ADB_QUERY_FAILED` when ADB does not list the
+serial while the session's process still runs); the marker equals the lease ID
 (`LEASE_MARKER_MISMATCH`); the boot ID, read after the marker, equals the session's
 (`LEASE_REBOOTED`); and, sampled after the last device read, the lease has not
-expired (`LEASE_EXPIRED`). Returns `{lease, avd, serial, expiresAt}`.
+expired (`LEASE_EXPIRED`). A marker or boot ID that cannot be read is a hung guest:
+`LEASE_BOOT_UNCONFIRMED`, which only the holder can fix, with `lease restart`. Returns `{lease, avd, serial, expiresAt}`.
 *Deviation: `--serial` became optional and `--avd` was added.*
 
 ### `lease renew --lease ID [--ttl D]`

@@ -75,11 +75,12 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "LEASE_WRONG_DEVICE":
       if (has("serial") || has("avd")) return "Use only the device this lease holds, given in details.";
       return noLongerCovers(cli, lease, acquire(""));
-    case "LEASE_MARKER_MISMATCH":
     case "LEASE_REBOOTED":
+      return `This is still your emulator, but it rebooted, so your lease no longer covers it. To go on with it, run \`${cli} lease release --lease ${lease}\`, then ${acquire(`--avd ${name} --take-running `)}.`;
+    case "LEASE_MARKER_MISMATCH":
       return noLongerCovers(cli, lease, acquire(""));
     case "LEASE_BOOT_UNCONFIRMED":
-      return has("lease") ? `Nothing confirms this device is yours right now. If you are done with it, run ${release}. Otherwise run ${check} once more; if that fails too, run ${restart}.` : undefined;
+      return has("lease") ? `This device does not answer; it may be rebooting or hung. If you are done with it, run ${release}. Otherwise run ${check} once more in a minute; if that fails too, run ${restart}.` : undefined;
     case "LEASE_HANDOFF_FAILED":
       return "No lease was granted. Run the acquire again once. If it fails again, name another AVD than details.avd with --avd.";
     case "EMULATOR_BOOT_TIMEOUT":

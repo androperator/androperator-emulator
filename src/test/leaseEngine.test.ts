@@ -448,7 +448,11 @@ describe("release and handoff", () => {
       host.addAvd("Pixel");
       const lease = await acquire({ avd: "Pixel" });
       hangGuest(lease.serial, hang);
-      await rejects(engine.check({ lease: lease.lease, serial: lease.serial }), "ADB_QUERY_FAILED");
+      const error = await rejects(engine.check({ lease: lease.lease, serial: lease.serial }), "LEASE_BOOT_UNCONFIRMED");
+      assert.equal((error.details as { lease: string }).lease, lease.lease);
+      assert.ok(errorHint(error as { code: string })!.includes(`lease restart --lease ${lease.lease}`));
+      assert.equal((await engine.restart({ lease: lease.lease })).lease, lease.lease);
+      await engine.check({ lease: lease.lease });
     });
 
     test(`recover stops an idle emulator whose guest is hung (${hang})`, async () => {
@@ -937,11 +941,11 @@ describe("engine review round 1", () => {
     assert.deepEqual([saved.helper.pid, saved.child.pid, saved.pgid], [77, 78, 77]);
   });
 
-  test("an offline device during check is an ADB query failure, and an unreadable boot on handoff is unconfirmed", async () => {
+  test("an unreadable guest is unconfirmed during check and on handoff, never another lease's", async () => {
     host.addAvd("Pixel");
     const first = await acquire({ avd: "Pixel" });
     host.emulator(first.serial)!.guestOk = false;
-    await rejects(engine.check({ lease: first.lease, serial: first.serial }), "ADB_QUERY_FAILED");
+    await rejects(engine.check({ lease: first.lease, serial: first.serial }), "LEASE_BOOT_UNCONFIRMED");
     host.emulator(first.serial)!.guestOk = true;
     await engine.release({ lease: first.lease });
     host.emulator(first.serial)!.guestOk = false;
@@ -1604,6 +1608,33 @@ describe("phase 3: what a refusal tells the caller", () => {
     assert.equal(host.emulator("emulator-5556"), undefined);
     assert.equal((await engine.startOrdinary({ name: "Pixel" })).started, true);
   });
+
+  test("a holder whose emulator rebooted gets the same emulator back by following the hint", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    host.emulator(first.serial)!.bootId = host.newBootId();
+    const hint = errorHint(await rejects(engine.check({ lease: first.lease }), "LEASE_REBOOTED") as { code: string })!;
+    assert.match(hint, new RegExp(`lease release --lease ${first.lease}\`.*lease acquire --avd Pixel --take-running --purpose P`, "s"));
+    await engine.release({ lease: first.lease });
+    const again = await acquire({ avd: "Pixel", takeRunning: true });
+    assert.deepEqual([again.adopted, again.serial, host.kills], [true, first.serial, []]);
+  });
+
+  for (const adopted of [false, true]) {
+    test(`check of ${adopted ? "an adopted" : "a launched"} emulator that ADB does not list right now cannot tell, and the lease stands`, async () => {
+      host.addAvd("Pixel");
+      if (adopted) host.runEmulator("Pixel", 5556);
+      const { lease, serial } = await acquire({ avd: "Pixel", takeRunning: adopted });
+      host.emulator(serial)!.listed = false;
+      const before = records();
+      const error = await rejects(engine.check({ lease }), "ADB_QUERY_FAILED");
+      assert.equal((error.details as { lease: string }).lease, lease);
+      assert.doesNotMatch(errorHint(error as { code: string })!, /release|acquire/);
+      assert.deepEqual(records(), before);
+      host.emulator(serial)!.listed = true;
+      await engine.check({ lease });
+    });
+  }
 
   test("recover on another holder's live lease is told to leave it", async () => {
     host.addAvd("Pixel");

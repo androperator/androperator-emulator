@@ -43,7 +43,7 @@ const HINTED: Array<[string, string, Record<string, unknown>]> = [
   ["LEASE_MARKER_FAILED", "", { lease: L }],
   ["LEASE_WRONG_DEVICE", "asked for another", { lease: L, serial: "emulator-5554" }],
   ["LEASE_WRONG_DEVICE", "taken over", { lease: L }],
-  ["LEASE_MARKER_MISMATCH", "", { lease: L }], ["LEASE_REBOOTED", "", { lease: L }],
+  ["LEASE_MARKER_MISMATCH", "", { lease: L }], ["LEASE_REBOOTED", "", { lease: L, avd: "Pixel" }],
   ["LEASE_BOOT_UNCONFIRMED", "", { lease: L }], ["LEASE_HANDOFF_FAILED", "", { lease: L, avd: "Pixel" }],
   ["EMULATOR_BOOT_TIMEOUT", "kept", { lease: L, avd: "Pixel", leaseKept: true, log: "/l" }],
   ["EMULATOR_BOOT_TIMEOUT", "not kept", { lease: L, avd: "Pixel", leaseKept: false, log: "/l" }],
@@ -118,7 +118,7 @@ describe("hints", () => {
   test("commands that can take or destroy another task's work are suggested only where listed", () => {
     const allowed: Record<string, string[]> = {
       "--reclaim": ["LEASE_HELD stale", "LEASE_RUNNING_UNLEASED reclaiming"],
-      "--take-running": ["LEASE_RUNNING_UNLEASED reclaiming", "LEASE_RUNNING_UNLEASED running", "start true"],
+      "--take-running": ["LEASE_REBOOTED", "LEASE_RUNNING_UNLEASED reclaiming", "LEASE_RUNNING_UNLEASED running", "start true"],
       "--replace": ["ANDROID_AVD_ALREADY_EXISTS"],
       "lease recover": ["LEASE_HELD stale", "LEASE_RESERVED reserved", "LEASE_NOT_GONE own lease", "LEASE_NOT_GONE reclaiming", "LEASE_NOT_GONE create or delete", "LEASE_COMMAND_TIMEOUT record left", "LEASE_CONFLICTING_RECORDS", "EMULATOR_START_FAILED record left"],
       "lease maintenance": [],

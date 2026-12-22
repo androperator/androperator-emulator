@@ -198,8 +198,8 @@ not be read), operations fail with the existing
 | `LEASE_REMOTE_ENDPOINT` | The configured ADB endpoint is not local. |
 | `LEASE_WRONG_DEVICE` | The device is not the leased AVD on the expected serial. |
 | `LEASE_MARKER_MISMATCH` | The device marker names another lease. |
-| `LEASE_REBOOTED` | The device booted again since the lease took it. |
-| `LEASE_BOOT_UNCONFIRMED` | The device's session (boot ID or serving emulator process) could not be read, during finalization or while classifying a record. |
+| `LEASE_REBOOTED` | The leased emulator (`details.avd`) booted again since the lease took it. |
+| `LEASE_BOOT_UNCONFIRMED` | The device's session (boot ID or serving emulator process) could not be read, during finalization, while classifying a record, or in `lease check` (a hung guest). |
 | `LEASE_MARKER_FAILED` | The marker could not be written and read back. |
 | `LEASE_HANDOFF_FAILED` | An idle handoff could not complete; the emulator stays idle. |
 | `EMULATOR_UNKNOWN_AVD` | The emulator runs an AVD this host does not define (deleted while it ran, or from another AVD home), or the serial belongs to another program that only registers with ADB as an emulator (`details.name` is null); the package does not stop it or pin it. |

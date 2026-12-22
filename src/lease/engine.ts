@@ -535,16 +535,28 @@ export class LeaseEngine {
     }
     if (request.serial !== undefined && request.serial !== record.serial) fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.serial}`, { lease: record.id, serial: record.serial });
     const listed = await s.see.listedFor(record.path);
-    if (!listed.some((entry) => entry.serial === record.serial)) fail("LEASE_WRONG_DEVICE", `${record.serial} does not run ${record.avd}`, { lease: record.id });
+    if (!listed.some((entry) => entry.serial === record.serial)) {
+      // Its recorded process still runs: it is only out of ADB's sight, as after a server restart.
+      if (await s.see.matches(record.session.process)) fail("ADB_QUERY_FAILED", `${record.avd} still runs but ADB does not list ${record.serial} right now; retry`, { lease: record.id, serial: record.serial });
+      fail("LEASE_WRONG_DEVICE", `${record.serial} does not run ${record.avd}`, { lease: record.id });
+    }
     const process = await s.see.emulatorProcess(record.serial, record.path, s.records);
     if (process.identity.pid !== record.session.process.pid || process.identity.startSec !== record.session.process.startSec || process.identity.startUsec !== record.session.process.startUsec) {
       fail("LEASE_WRONG_DEVICE", `${record.serial} is served by another emulator process`, { lease: record.id });
     }
-    const marker = await s.see.shell(record.serial, `cat ${MARKER} 2>/dev/null`);
+    // The emulator is this lease's; a guest that does not answer is hung, which only its holder can fix.
+    const guest = async <T>(read: () => Promise<T>): Promise<T> => {
+      try {
+        return await read();
+      } catch (error) {
+        if (isFailure(error)) fail("LEASE_BOOT_UNCONFIRMED", error.message, { ...error.details, lease: record.id });
+        throw error;
+      }
+    };
+    const marker = await guest(() => s.see.shell(record.serial, `cat ${MARKER} 2>/dev/null`));
     if (marker.stdout.trim() !== record.id) fail("LEASE_MARKER_MISMATCH", `The marker on ${record.serial} names another lease`, { lease: record.id });
-    let bootId: string;
-    try { bootId = await s.see.bootId(record.serial); } catch (error) { fail("LEASE_BOOT_UNCONFIRMED", (error as LeaseFailure).message, { lease: record.id }); }
-    if (bootId !== record.session.bootId) fail("LEASE_REBOOTED", `${record.serial} booted again since lease ${record.id} took it`, { lease: record.id });
+    const bootId = await guest(() => s.see.bootId(record.serial));
+    if (bootId !== record.session.bootId) fail("LEASE_REBOOTED", `${record.serial} booted again since lease ${record.id} took it`, { lease: record.id, avd: record.avd });
     if (Date.parse(record.expiresAt) <= this.host.now()) fail("LEASE_EXPIRED", `Lease ${record.id} expired; renew it`, { lease: record.id, serial: record.serial });
     return { record };
   }
