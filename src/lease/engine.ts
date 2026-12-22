@@ -153,12 +153,15 @@ export class LeaseEngine {
         s.remove(s.require(record.id));
         return { kind: "boot" };
       }
-      if (await s.see.ownLaunchAlive(record.launch) && !(await s.ownLaunchRegistered(record))) {
-        // A launch that registered before but is not listed now may only be behind a
-        // restarted ADB server: that is "cannot tell", not a case for recover's signals.
-        if (record.launch!.registered) return { kind: "blocked", failure: failure("ADB_QUERY_FAILED", `${avd.name}'s registered emulator is not listed right now; retry`, { serial: record.serial }) };
-        return { kind: "blocked", failure: failure("LEASE_NOT_GONE", `${avd.name}'s stale launch is alive but never registered`, { recover: true }) };
+      let state: DeviceState;
+      try {
+        state = await s.deviceState(record);
+      } catch (error) {
+        // Cannot tell whose emulator runs: its record is what recover needs to stop it.
+        if (!isFailure(error)) throw error;
+        return { kind: "blocked", failure: failure("ADB_QUERY_FAILED", `${avd.name}'s stale lease cannot be checked: ${error.message}; retry, or run lease recover`, { ...error.details, serial: record.serial }) };
       }
+      if (state === "own-unregistered") return { kind: "blocked", failure: failure("LEASE_NOT_GONE", `${avd.name}'s stale launch is alive but never registered`, { recover: true }) };
       if (running) {
         if (listed.length === 0) return { kind: "skipped", failure: failure("LEASE_HELD", `${avd.name} is starting or stopping`, { retryable: true }) };
         if (!request.takeRunning) return { kind: "blocked", failure: failure("LEASE_RUNNING_UNLEASED", `${avd.name} is running; use --take-running`) };

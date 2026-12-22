@@ -654,6 +654,24 @@ describe("registration and hung emulators", () => {
     assert.equal((await acquire({ avd: "Pixel", reclaim: true })).reclaimed, first.lease);
   });
 
+  for (const how of ["guest", "offline"] as const) {
+    test(`reclaiming a stale lease keeps its record while the device cannot be read (${how})`, async () => {
+      host.addAvd("Pixel");
+      const first = await acquire({ avd: "Pixel", ttlSeconds: 60 });
+      await host.sleep(120_000);
+      hangGuest(first.serial, how);
+      const before = record("Pixel");
+      for (const takeRunning of [false, true]) {
+        await rejects(acquire({ avd: "Pixel", reclaim: true, takeRunning }), "ADB_QUERY_FAILED");
+        assert.deepEqual(record("Pixel"), before);
+      }
+      // The kept session and launch are what recover needs to stop the hung emulator.
+      const recovered = await engine.recover({ avd: "Pixel" });
+      assert.equal(recovered.records[0].action, "stopped");
+      assert.equal(host.emulator(first.serial), undefined);
+    });
+  }
+
   test("a settings write that cannot read the device says so, and the target stays good", async () => {
     host.addAvd("Pixel");
     const lease = await acquire({ avd: "Pixel" });
