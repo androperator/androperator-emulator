@@ -586,9 +586,16 @@ start with maintenance off.
 | `idle` | the device is in its session | return that serial with `started: false`, and remove the idle record (the emulator is now in unleased use) |
 | `idle` (left by reconcile) | otherwise | treat as "none"; the idle record is removed after the successor is written, or before the serial of an emulator from a later boot is returned |
 | any other record | any | refuse `LEASE_RESERVED` |
-| none | ADB lists it | return the existing serial with `started: false` |
+| none | ADB lists it | return the existing serial with `started: false` after the boot wait below |
 | none | running, ADB does not list it | refuse `EMULATOR_ALREADY_RUNNING` ("starting or stopping; retry") |
 | none | not running | allocate a port, write `ordinary/booting`, launch, wait unlocked for registration. Then (continuation section): if the record is still the same generation and still `ordinary/booting`, remove it; if it is the same generation but another operation marked it `stopping`, finish it with F (remove it only if the barrier passes) and fail `EMULATOR_START_FAILED` (`details.recover = true` when kept); if it is gone, succeed only if own launch is registered by the launch handle's identity. Boot completion is awaited after that. Registration timeout (continuation section, same generation, and still `ordinary/booting`; a record another operation marked `stopping` is finished with F and removed only if the barrier passes): `own-registered`: S, then remove (if the barrier fails, the record stays `ordinary/stopping`); `foreign`, or `absent` with the barrier passing: remove; otherwise mark `ordinary/failed` and keep it. Fail `EMULATOR_START_FAILED` (`details.recover = true` when kept). |
+
+A start waits for boot unlocked and holding no record, whether it launched the emulator
+or found it running. It then decides in a section, by the directory's records: a conflict
+or corrupt record refuses as above; a `lease` refuses `LEASE_HELD`; an `idle` record of the
+device's session is removed; any other reservation refuses `LEASE_RESERVED`. The start
+fails `EMULATOR_START_FAILED` unless the serial is still served by the emulator it
+launched or found.
 
 `start NAME --lease ID` acts on that lease, after the checks `lease restart` makes
 for expiry, endpoint and conflict, and only when the lease's directory is the

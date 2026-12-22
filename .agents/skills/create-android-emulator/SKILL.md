@@ -70,27 +70,33 @@ emulator. Every CLI invocation returns one JSON envelope; check exit status and
 and retry only after addressing its cause. A failed start can leave an emulator
 running; check `status` before launching again.
 
+On macOS on Apple silicon, lifecycle commands respect emulator leases held by
+other agents: `start`, `stop`, `create --replace`, `delete` and `storage` refuse an
+AVD that is leased (`LEASE_HELD`) or reserved (`LEASE_RESERVED`). Report the holder
+from `lease status` instead of working around the refusal.
+
 Existing names are refused. Reuse a suitable existing device or choose a fresh
 name. Use `create --replace` only when the user has authorized discarding that
-AVD's data. Before replacement, stop the target if running, then poll `status`
-with a bounded timeout to confirm its serial disappears. `stop` only requests
-shutdown. Replacement/deletion refuse running AVDs and fail closed on uncertain
+AVD's data. Before replacement, stop the target if running with
+`stop --serial <serial>` (the serial from `status`). On macOS on Apple silicon `stop`
+returns once the emulator is gone; elsewhere it only requests shutdown, so poll `status` with a
+bounded timeout to confirm its serial disappears. Replacement/deletion refuse running AVDs and fail closed on uncertain
 ADB state; resolve that state instead of bypassing the checks. Serialize lifecycle
 operations for the same AVD.
 
 `storage` changes configured capacity only; it does not resize existing userdata.
 Prefer a fresh AVD for a capacity change. Creation does not configure an SD card,
 force qcow2 allocation, or disable snapshot saving. Do not promise the reference
-AVD workflow's sparse disk or snapshot-free behavior. CLI launch disables snapshot
-loading. If snapshot saving must be disabled, use library `startAvd` with
-`["-no-snapshot-save"]`, then both readiness waits described below.
+AVD workflow's sparse disk or snapshot-free behavior. `start` defaults to a cold
+boot (`--mode cold`, no snapshot load); `--mode quick` loads the quickboot
+snapshot. Starts accept only allowlisted emulator options, so snapshot saving
+cannot be disabled through this package.
 
 ## Verify and report
 
-Successful CLI `start` returns `data.serial` and `booted: true` after registration
-and both boot properties pass. Use that returned serial, never assume port 5554.
-If reusing an already-running target, resolve its serial by AVD name in `status`
-and use `wait <serial>` to verify readiness.
+Successful CLI `start` returns `data.serial` and `booted: true` once the boot has
+completed. Use that returned serial, never assume port 5554. For an AVD that was
+already running, `start` returns its serial with `started: false`.
 
 ```sh
 "$adb" -s "$serial" shell df -h /data
@@ -115,23 +121,17 @@ Distinguish unavailable measurements from verified results.
 ## Library integration
 
 The root export supplies `getDefaultRuntimeConfig`, `createAvd`,
-`inspectConfiguredAvd`, `listRunningEmulators`, `startAvd`,
-`waitForEmulatorRegistration`, `waitForBootCompletion`, `stopAvd`, and
-`getAvdConfigPath`. Use the same selections and replacement/license boundaries.
+`inspectConfiguredAvd`, `listRunningEmulators`, `startEmulator`, `stopEmulator`
+and `getAvdConfigPath`. Use the same selections and replacement/license boundaries.
 
 ```js
-import {
-  getDefaultRuntimeConfig, createAvd, startAvd,
-  waitForEmulatorRegistration, waitForBootCompletion,
-} from '@androperator/emulator';
+import { getDefaultRuntimeConfig, createAvd, startEmulator } from '@androperator/emulator';
 
 const config = getDefaultRuntimeConfig();
 await createAvd(config, {
   name, systemImage: image, deviceProfile: profile, dataPartitionSize: '24G',
 });
-await startAvd(config, name, ['-no-window', '-no-audio']);
-const serial = await waitForEmulatorRegistration(config, name);
-await waitForBootCompletion(config, serial);
+const { serial, started } = await startEmulator(config, { name, headless: true });
 ```
 
-`startAvd` confirms spawn only; both waits are required to confirm readiness.
+`startEmulator` returns after the boot completes.

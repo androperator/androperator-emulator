@@ -14,6 +14,7 @@ import { promisify } from "node:util";
 import { adbDevices, adbShell, consoleAvdName } from "./adbSocket.js";
 import type { AdbDevice, ShellResult } from "./adbSocket.js";
 import type { Endpoint } from "./endpoint.js";
+import { requireExecutable } from "./executable.js";
 import { fail } from "./errors.js";
 import type { AvdInfo, Binaries, HeldResult, LaunchOutcome, LaunchProgress, LaunchRequest, LeaseHost, LockSection, ProcInfo, PsEntry } from "./host.js";
 import type { ProcessIdentity } from "./records.js";
@@ -297,7 +298,7 @@ export class NodeHost implements LeaseHost {
   }
 
   binaries(options: string[]): Binaries {
-    const launcher = realpathSync.native(this.options.emulatorPath);
+    const launcher = realpathSync.native(requireExecutable(this.options.emulatorPath));
     const qemuDir = join(dirname(launcher), "qemu", "darwin-aarch64");
     const qemu = join(qemuDir, options.includes("-no-window") ? "qemu-system-aarch64-headless" : "qemu-system-aarch64");
     // Stored as a realpath so it compares equal to procinfo's executable path.

@@ -1,6 +1,6 @@
 {
   "name": "@androperator/emulator",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Android emulator lifecycle library and structured CLI extracted from Androperator",
   "type": "module",
   "main": "./dist/index.js",
@@ -32,7 +32,7 @@
   "scripts": {
     "build": "rm -rf dist && tsc && cp src/lease/containment-allowlist.json dist/containment-allowlist.json",
     "build:helper": "node scripts/build-helper.mjs",
-    "test": "node --test dist/test/*.test.js",
+    "test": "node --import ./dist/test/setup.js --test dist/test/*.test.js",
     "prepack": "rm -rf helper && npm run build",
     "release:pack": "node scripts/pack-release.mjs"
   },

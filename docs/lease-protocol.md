@@ -53,7 +53,7 @@ progress, if any, goes to stderr.
 | Lease ID | 8 lowercase hex characters. |
 | Serial | `emulator-<port>`. |
 | Console ports | Even ports 5554–5584; `--port` must be one of them. |
-| Owner | `{label, worktree, host}`, each a string or null. `label` defaults to `$ANDROPERATOR_LEASE_OWNER`, then `$CLAUDE_SESSION_ID`, then `$CODEX_THREAD_ID`; `worktree` to the Git top level of the working directory (or the directory); `host` to the host name. |
+| Owner | `{label, worktree, host}`, each a string or null. `label` defaults to `$ANDROPERATOR_LEASE_OWNER`, then `$CLAUDE_SESSION_ID`, then `$CODEX_THREAD_ID`; `worktree` to the Git top level of the working directory (or the directory); `host` to the host name. A relative `worktree` is recorded as an absolute path; for another `host` it must already be absolute. |
 
 ## Commands
 
@@ -123,7 +123,10 @@ where `action` is `stopped`, `discarded`, `removed`, `skipped` or `kept`; `code`
 the reason for `skipped` or `kept` (else null); `signaled` lists the signals sent
 for that record (`[]`, `["SIGTERM"]` or `["SIGTERM","SIGKILL"]`); `inconsistent` is
 the SDK file inconsistency or null; `groupMembers` lists PIDs left in a reused group
-or `[]`. A failure carries the same list in `details.records`.
+or `[]`. A failure carries the same list in `details.records`. Recover runs even when
+the ADB server cannot be started; a failure then has the server's error in
+`details.adbServer`, and is `ADB_QUERY_FAILED` where an emulator could not be confirmed
+gone.
 
 ### `lease maintenance on [--require-empty] | off | status`
 
@@ -313,17 +316,37 @@ blocking until `lease recover`. Registered launches do not need the allowlist.
 
 ## Library API (0.4.0)
 
-Additions, all asynchronous and all refusing with the codes above:
+Additions, all refusing with the codes above and all asynchronous except
+`leaseSupport`:
 
 | Export | Purpose |
 | --- | --- |
-| `leaseSupport(config)` | `{supported, reason, root, helper}` |
+| `leaseSupport(config?)` | `{supported, reason, root, helper}`; `reason` is null, `platform`, `helper-missing` or `helper-probe-failed`. Never starts ADB or creates the root. |
 | `leaseStatus(config)` | the `lease status` data |
-| `acquireLease(config, request)`, `checkLease(config, {lease, serial?, avds?})`, `renewLease(config, {lease, ttlSeconds})`, `restartLease(config, {lease, …})`, `releaseLease(config, {lease, stop})`, `recoverLease(config, {avd})`, `setLeaseMaintenance(config, on)` | the `lease` commands |
-| `startEmulator(config, {name, mode, options?, lease?})` | guarded start; returns `{avdName, serial, booted, started, handle}` where `handle` is an opaque launch handle |
+| `acquireLease(config, request)`, `checkLease(config, {lease, serial?, avds?})`, `renewLease(config, {lease, ttlSeconds})`, `restartLease(config, {lease, …})`, `releaseLease(config, {lease, stop})`, `recoverLease(config, {avd})`, `setLeaseMaintenance(config, on, {requireEmpty?})`, `leaseMaintenanceStatus(config)` | the `lease` commands; `acquireLease` fills in owner fields the request leaves out, as the CLI does |
+| `startEmulator(config, {name, mode?, headless?, options?, lease?, bootTimeoutSeconds?})` | guarded start; returns once the boot has completed, with `{avdName, serial, booted, started, handle}` where `handle` is an opaque launch handle, null when no ordinary launch happened (already running, or `lease`). `mode` with `lease` refuses `LEASE_OPTION_REFUSED` on every platform. |
 | `stopEmulator(config, {serial, lease?})` | guarded stop |
 | `pinTarget(config, {handle} | {lease} | {serial})` | issues a pinned target only when registration matches the handle's generation (or the lease is `ready`, or the serial runs a local AVD and no record, orphans included, has that AVD's name or that serial) under the lock; a serial whose console names an AVD this host does not define refuses `EMULATOR_UNKNOWN_AVD`; any other mismatch refuses `LEASE_TARGET_CHANGED` |
-| `writeDeviceSetting(config, target, {namespace, key, value})` | guarded settings write through the held device client |
+| `writeDeviceSetting(config, target, {namespace, key, value})` | guarded settings write through the held device client; `namespace` is `system`, `secure` or `global`, checked at run time |
+
+On Linux and Intel Macs, `pinTarget` takes a handle or a serial (a lease refuses
+`LEASE_UNSUPPORTED_PLATFORM`); the serial must run an AVD this host defines, and the
+target records its boot ID. Each `writeDeviceSetting` rechecks the AVD name and boot
+ID first (`LEASE_TARGET_CHANGED` on a mismatch) and then writes through the
+configured ADB. This catches a reused serial without claiming the Mac's lock.
+
+Guarded operations reach ADB through the engine's own socket client on the
+endpoint of `RuntimeConfig.adbEndpoint`, or, with the default runner and no `adb`
+adapter, the endpoint resolved from the environment as above. An injected runner or
+`adb` adapter without `adbEndpoint` is refused (`INVALID_ARGUMENT`). Before
+device work the package starts that ADB server (`adb -P <port> start-server`, or
+`start-server` through the adapter), outside any lock section. On a supported Mac
+neither the runner nor the adapter does any other ADB or device work; the runner
+still runs SDK package operations (`sdkmanager` image checks, downloads and
+licenses) before a guarded create takes the lock.
+
+`scripts/public-exports.json` lists every runtime export with what it may do; the
+test suite and the release check compare the packed library against it.
 
 Guarded SDK mutations keep their names: `createAvd(config, options)` and
 `deleteAvd(config, name)` keep their signatures; `setAvdDataPartitionSize` becomes

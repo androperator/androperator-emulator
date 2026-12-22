@@ -22,6 +22,8 @@ if (withHelper) {
 if (process.env.RELEASE_TAG) {
   assert.match(process.env.RELEASE_TAG, /^v\d+\.\d+\.\d+$/);
   assert.equal(process.env.RELEASE_TAG, `v${manifest.version}`);
+  // Without the helper every guarded command refuses on Apple silicon.
+  assert.ok(withHelper, 'A release archive must include the lease helper: pack with --with-helper on macOS arm64');
 }
 const temporary = mkdtempSync(join(tmpdir(), 'emulator-release-'));
 const run = (command, args, cwd = process.cwd()) => execFileSync(command, args, { cwd, encoding: 'utf8' });
@@ -53,7 +55,8 @@ try {
   assert.equal(version.data.name, manifest.name);
   assert.equal(version.data.version, manifest.version);
   run(cli, ['--help'], temporary);
-  run(process.execPath, ['--input-type=module', '-e', "import { getDefaultRuntimeConfig } from '@androperator/emulator'; if (typeof getDefaultRuntimeConfig !== 'function') throw new Error('Missing library export');"], temporary);
+  verifyPublicSurface(temporary);
+  verifyLeaseReporting(cli, version.data, withHelper);
   if (destinationArgument) {
     const destination = resolve(destinationArgument);
     copyFileSync(archive, destination);
@@ -63,6 +66,35 @@ try {
   }
 } finally {
   rmSync(temporary, { recursive: true, force: true });
+}
+
+/**
+ * The installed library exports exactly scripts/public-exports.json, and no internal
+ * module (the lease engine, the backend, raw lifecycle helpers) is reachable by subpath.
+ */
+function verifyPublicSurface(directory) {
+  const expected = Object.keys(JSON.parse(readFileSync('scripts/public-exports.json', 'utf8')).exports).sort();
+  const script = `
+    const pkg = await import('@androperator/emulator');
+    console.log(JSON.stringify(Object.keys(pkg).sort()));
+    for (const path of ['dist/lease/engine.js', 'dist/lease/backend.js', 'dist/lifecycle.js', 'dist/hostToolClient.js', 'dist/index.js']) {
+      try { await import('@androperator/emulator/' + path); throw new Error('reachable: ' + path); }
+      catch (error) { if (error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error; }
+    }`;
+  const actual = JSON.parse(run(process.execPath, ['--input-type=module', '-e', script], directory));
+  assert.deepEqual(actual, expected, 'The packed library exports differ from scripts/public-exports.json');
+}
+
+/** `lease` is advertised only with a working helper; without one, lease commands refuse. */
+function verifyLeaseReporting(cli, versionData, helperPresent) {
+  const supportedMac = process.platform === 'darwin' && process.arch === 'arm64';
+  assert.equal(versionData.capabilities.includes('lease'), supportedMac && helperPresent, 'lease capability');
+  assert.equal(versionData.leaseSchema, supportedMac && helperPresent ? 2 : undefined, 'leaseSchema');
+  assert.equal(typeof versionData.leaseRoot, 'string', 'leaseRoot');
+  if (helperPresent) return; // Never touch this account's real lease root from a release check.
+  const refused = spawnSync(cli, ['lease', 'status'], { encoding: 'utf8' });
+  assert.equal(refused.status, 1, refused.stdout);
+  assert.equal(JSON.parse(refused.stdout).error.code, supportedMac ? 'LEASE_HELPER_UNAVAILABLE' : 'LEASE_UNSUPPORTED_PLATFORM');
 }
 
 /** Checks the helper in the final archive and as installed from it. */

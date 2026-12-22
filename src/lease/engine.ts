@@ -5,7 +5,7 @@ import type { AvdInfo, LaunchOutcome, LeaseHost } from "./host.js";
 import { Section, MARKER, iso, noKill, type DeviceState, type Placed } from "./core.js";
 import { Observation } from "./observe.js";
 import type { ContainmentAllowlist } from "./containment.js";
-import { sameSession, withState, type Launch, type LeaseFileRecord, type LeaseRecord, type Owner, type Session, type ProcessIdentity } from "./records.js";
+import { sameSession, withState, type Launch, type LeaseFileRecord, type LeaseRecord, type Owner, type Session, type ProcessIdentity, sameIdentity } from "./records.js";
 import type { LeaseStore, StoredRecord } from "./store.js";
 
 export const LEASE_START_OPTIONS = ["-no-snapshot"];
@@ -30,6 +30,12 @@ export function managedOptions(base: readonly string[], headless: { window: bool
   validateCallerOptions(caller);
   return [...base, "-crash-report-mode", "disabled",
     ...(headless.window ? [] : ["-no-window"]), ...(headless.audio ? [] : ["-no-audio"]), ...caller];
+}
+
+/** Settings a guarded write accepts; checked at run time on every platform. */
+export function validateDeviceSetting(setting: { namespace: string; key: string; value: string }): void {
+  if (!["system", "secure", "global"].includes(setting.namespace)) fail("INVALID_ARGUMENT", "The settings namespace must be system, secure or global", { namespace: setting.namespace });
+  if (!/^[A-Za-z0-9_.]+$/.test(setting.key) || !/^[A-Za-z0-9_.:,/ -]*$/.test(setting.value)) fail("INVALID_ARGUMENT", "Unsupported setting key or value");
 }
 
 export interface AcquireRequest {
@@ -80,7 +86,7 @@ export interface EngineDeps {
   avdHome: string;
 }
 
-interface RecoverEntry {
+export interface RecoverEntry {
   kind: string;
   id: string;
   file: string;
@@ -494,28 +500,34 @@ export class LeaseEngine {
 
   async check(request: { lease: string; serial?: string; avds?: string[] }) {
     return this.section(async (s, avds) => {
-      const { record } = this.leaseOf(s, request.lease);
-      this.conflictCheck(s, record.path);
-      this.endpointCheck(record);
-      if (record.state !== "ready") fail("LEASE_NOT_READY", `Lease ${record.id} is ${record.state}`, { lease: record.id, state: record.state });
-      if (request.avds?.length && !request.avds.some((name) => sameName(name, record.avd) || avds.some((avd) => sameName(avd.name, name) && avd.path === record.path))) {
-        fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.avd}`, { lease: record.id, avd: record.avd });
-      }
-      if (request.serial !== undefined && request.serial !== record.serial) fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.serial}`, { lease: record.id, serial: record.serial });
-      const listed = await s.see.listedFor(record.path);
-      if (!listed.some((entry) => entry.serial === record.serial)) fail("LEASE_WRONG_DEVICE", `${record.serial} does not run ${record.avd}`, { lease: record.id });
-      const process = await s.see.emulatorProcess(record.serial, record.path, s.records);
-      if (process.identity.pid !== record.session.process.pid || process.identity.startSec !== record.session.process.startSec || process.identity.startUsec !== record.session.process.startUsec) {
-        fail("LEASE_WRONG_DEVICE", `${record.serial} is served by another emulator process`, { lease: record.id });
-      }
-      const marker = await s.see.shell(record.serial, `cat ${MARKER} 2>/dev/null`);
-      if (marker.stdout.trim() !== record.id) fail("LEASE_MARKER_MISMATCH", `The marker on ${record.serial} names another lease`, { lease: record.id });
-      let bootId: string;
-      try { bootId = await s.see.bootId(record.serial); } catch (error) { fail("LEASE_BOOT_UNCONFIRMED", (error as LeaseFailure).message, { lease: record.id }); }
-      if (bootId !== record.session.bootId) fail("LEASE_REBOOTED", `${record.serial} booted again since lease ${record.id} took it`, { lease: record.id });
-      if (Date.parse(record.expiresAt) <= this.host.now()) fail("LEASE_EXPIRED", `Lease ${record.id} expired; renew it`, { lease: record.id, serial: record.serial });
+      const { record } = await this.verifyHeld(s, avds, request);
       return { lease: record.id, avd: record.avd, serial: record.serial, ...this.expiry(record) };
     }, { exempt: true });
+  }
+
+  /** `lease check`'s device checks, inside the caller's section. */
+  private async verifyHeld(s: Section, avds: AvdInfo[], request: { lease: string; serial?: string; avds?: string[] }) {
+    const { record } = this.leaseOf(s, request.lease);
+    this.conflictCheck(s, record.path);
+    this.endpointCheck(record);
+    if (record.state !== "ready") fail("LEASE_NOT_READY", `Lease ${record.id} is ${record.state}`, { lease: record.id, state: record.state });
+    if (request.avds?.length && !request.avds.some((name) => sameName(name, record.avd) || avds.some((avd) => sameName(avd.name, name) && avd.path === record.path))) {
+      fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.avd}`, { lease: record.id, avd: record.avd });
+    }
+    if (request.serial !== undefined && request.serial !== record.serial) fail("LEASE_WRONG_DEVICE", `Lease ${record.id} holds ${record.serial}`, { lease: record.id, serial: record.serial });
+    const listed = await s.see.listedFor(record.path);
+    if (!listed.some((entry) => entry.serial === record.serial)) fail("LEASE_WRONG_DEVICE", `${record.serial} does not run ${record.avd}`, { lease: record.id });
+    const process = await s.see.emulatorProcess(record.serial, record.path, s.records);
+    if (process.identity.pid !== record.session.process.pid || process.identity.startSec !== record.session.process.startSec || process.identity.startUsec !== record.session.process.startUsec) {
+      fail("LEASE_WRONG_DEVICE", `${record.serial} is served by another emulator process`, { lease: record.id });
+    }
+    const marker = await s.see.shell(record.serial, `cat ${MARKER} 2>/dev/null`);
+    if (marker.stdout.trim() !== record.id) fail("LEASE_MARKER_MISMATCH", `The marker on ${record.serial} names another lease`, { lease: record.id });
+    let bootId: string;
+    try { bootId = await s.see.bootId(record.serial); } catch (error) { fail("LEASE_BOOT_UNCONFIRMED", (error as LeaseFailure).message, { lease: record.id }); }
+    if (bootId !== record.session.bootId) fail("LEASE_REBOOTED", `${record.serial} booted again since lease ${record.id} took it`, { lease: record.id });
+    if (Date.parse(record.expiresAt) <= this.host.now()) fail("LEASE_EXPIRED", `Lease ${record.id} expired; renew it`, { lease: record.id, serial: record.serial });
+    return { record };
   }
 
   // --- renew ----------------------------------------------------------------
@@ -889,8 +901,11 @@ export class LeaseEngine {
   // --- guarded ordinary start -------------------------------------------------
 
   async startOrdinary(request: { name: string; mode?: keyof typeof ORDINARY_MODE_OPTIONS; headless?: boolean; options?: string[]; bootTimeoutSeconds?: number; lease?: string }) {
+    if (request.mode !== undefined && !Object.hasOwn(ORDINARY_MODE_OPTIONS, request.mode)) fail("INVALID_ARGUMENT", `Unknown start mode ${request.mode}; use cold, quick or wipe`);
+    validateCallerOptions(request.options ?? []);
     if (request.lease !== undefined) return this.startLeased({ ...request, lease: request.lease });
     const timeoutMs = (request.bootTimeoutSeconds ?? 180) * 1000;
+    const deadline = this.host.now() + timeoutMs;
     const claim = await this.section(async (s, avds) => {
       const avd = findAvd(avds, request.name);
       if (!avd) fail("EMULATOR_NOT_FOUND", `No AVD named ${request.name}`, { name: request.name });
@@ -903,15 +918,16 @@ export class LeaseEngine {
       if (record?.kind === "idle") {
         if (await s.inRecordedSession(record)) {
           s.remove(stored);
-          return { existing: record.serial };
+          return { existing: record.serial, path: avd.path, process: record.session.process };
         }
         replaced = stored;
       } else if (record) fail("LEASE_RESERVED", `${avd.name} is reserved`, { record: record.id });
       const listed = await s.see.listedFor(avd.path);
       if (listed.length) {
+        const { identity } = await s.see.emulatorProcess(listed[0].serial, avd.path, s.records);
         // Unleased use from here on: an idle record from an earlier boot must not outlive it.
         if (replaced) s.remove(replaced);
-        return { existing: listed[0].serial };
+        return { existing: listed[0].serial, path: avd.path, process: identity };
       }
       if (await s.see.isRunning(avd.path, s.records)) fail("EMULATOR_ALREADY_RUNNING", `${avd.name} is starting or stopping; retry`);
       const port = await s.allocatePort(null, new Set(replaced ? [replaced.record.id] : []));
@@ -928,7 +944,15 @@ export class LeaseEngine {
       const launched = (s.require(ordinary.id).record as { launch: Launch }).launch;
       return { id: ordinary.id, launch: launched, serial: ordinary.serial, path: avd.path };
     });
-    if ("existing" in claim) return { avdName: request.name, serial: claim.existing as string, booted: false, started: false, handle: null };
+    if ("existing" in claim) {
+      const serial = claim.existing as string;
+      // Only the process this start found counts, not another one on the same serial.
+      await this.awaitBooted({ name: request.name, path: claim.path, serial }, deadline, async (s) => {
+        if (!(await s.see.listedFor(claim.path)).some((entry) => entry.serial === serial)) return false;
+        return sameIdentity((await s.see.emulatorProcess(serial, claim.path, s.records)).identity, claim.process!);
+      });
+      return { avdName: request.name, serial, booted: true, started: false, handle: null };
+    }
     // If another section removed the reservation (R1 found the launch registered), the
     // continuation below decides by the launch handle's identity.
     const registered = await this.awaitBoot(claim.id!, claim.launch!.id, claim.serial!, claim.path!, timeoutMs, false).catch((error) => {
@@ -967,7 +991,39 @@ export class LeaseEngine {
       }
       if (!registered || !(await this.handleRegistered(s, handle))) fail("EMULATOR_START_FAILED", `${request.name}'s start was superseded`);
     }, { exempt: true });
-    return { avdName: request.name, serial: claim.serial!, booted: false, started: true, handle };
+    await this.awaitBooted({ name: request.name, path: handle.path, serial: handle.serial }, deadline, (s) => this.handleRegistered(s, handle));
+    return { avdName: request.name, serial: claim.serial!, booted: true, started: true, handle };
+  }
+
+  /**
+   * Waits, unlocked, for an ordinary start's emulator to finish booting, then decides in a
+   * section whether the caller may have it. Its start holds no record by now, so another
+   * operation may have leased, stopped or replaced it meanwhile: any record of the
+   * directory belongs to someone else, and a serial-only check could report a
+   * replacement's boot. An idle record of a lease that came and went is removed, as when a
+   * start finds one: the emulator is in unleased use from here.
+   */
+  private async awaitBooted({ name, path, serial }: { name: string; path: string; serial: string }, deadline: number, stillOurs: (s: Section) => Promise<boolean>): Promise<void> {
+    for (;;) {
+      try {
+        const prop = await this.host.shell(serial, "getprop sys.boot_completed");
+        if (prop.exitCode === 0 && prop.stdout.trim() === "1") break;
+      } catch {
+        // Not up yet.
+      }
+      if (this.host.now() >= deadline) fail("EMULATOR_BOOT_TIMEOUT", `Timed out waiting for emulator ${serial} to finish booting`, { serial });
+      await this.host.sleep(3_000);
+    }
+    await this.section(async (s) => {
+      s.see.refresh();
+      this.conflictCheck(s, path);
+      const stored = s.of(path).records[0];
+      const record = stored?.record;
+      if (record?.kind === "lease") fail("LEASE_HELD", `${name} was leased while this start waited`, { lease: record.id });
+      if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} was reserved while this start waited`, { record: record.id });
+      if (record?.kind === "idle" && (await s.inRecordedSession(record))) s.remove(stored);
+      if (!(await stillOurs(s))) fail("EMULATOR_START_FAILED", `${serial} no longer runs the emulator this start selected`, { serial });
+    }, { exempt: true });
   }
 
   private async handleRegistered(s: Section, handle: { path: string; serial: string; launch: ProcessIdentity & { pgid: number } }): Promise<boolean> {
@@ -1052,8 +1108,8 @@ export class LeaseEngine {
 
   // --- storage and SDK mutations ----------------------------------------------
 
-  /** Runs `edit` in a lock section after the storage-edit checks. */
-  async storageEdit(name: string, edit: () => void) {
+  /** Runs `edit` on the AVD's directory in a lock section after the storage-edit checks. */
+  async storageEdit(name: string, edit: (path: string) => Promise<void>) {
     return this.section(async (s, avds) => {
       const avd = findAvd(avds, name);
       if (!avd) fail("EMULATOR_NOT_FOUND", `No AVD named ${name}`, { name });
@@ -1063,93 +1119,137 @@ export class LeaseEngine {
       if (record?.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { lease: record.id });
       if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} is reserved`, { record: record.id });
       if (await s.see.isRunning(avd.path, s.records)) fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
-      edit();
+      await edit(avd.path);
     });
   }
 
-  /** A guarded avdmanager create, replace or delete, run as a held command. */
-  async sdkMutation(operation: "create" | "replace" | "delete", name: string, program: string, args: string[]) {
+  /** Refuses what `sdkMutation` would refuse now, before the caller downloads anything.
+   *  Advisory: the mutation repeats every check in its own section. */
+  async checkSdkMutation(operation: "create" | "replace" | "delete", name: string, args: string[]): Promise<void> {
+    await this.section(async (s, avds) => { await this.sdkChecks(s, avds, operation, name, args); });
+  }
+
+  private async sdkChecks(s: Section, avds: AvdInfo[], operation: "create" | "replace" | "delete", name: string, args: string[]) {
+    const avd = findAvd(avds, name);
+    // A replace of a name that is not an AVD creates it: it gets create's checks.
+    const creating = !avd && operation !== "delete";
+    // Create and replace write `<avd home>/<name>.avd`, whatever an existing `.ini` says;
+    // a path argument would put it where the package cannot check it.
+    if (operation !== "delete" && args.some((arg) => arg === "-p" || arg === "--path" || arg.startsWith("--path="))) {
+      fail("INVALID_ARGUMENT", "A guarded create places the AVD in the AVD home; a path argument is not supported");
+    }
+    const target = this.host.realPath(`${this.deps.avdHome.replace(/\/+$/, "")}/${name}.avd`);
+    // APFS is case-insensitive by default: compare directories without regard to case.
+    const same = (path: string) => path.toLowerCase() === target.toLowerCase();
+    const path = avd?.path ?? (creating ? target : `/nonexistent-avd/${name}`);
+    if (avd) {
+      await this.reconcile(s, avd.path);
+      this.conflictCheck(s, avd.path);
+    }
+    if (!avd) {
+      // No AVD has this name: records filed under it (or naming it) are orphans, which
+      // only recover's barrier may clear, and a corrupt one is for the operator.
+      const corrupt = s.fleet.corrupt.find((c) => sameName(c.name, name));
+      if (corrupt) fail("LEASE_CORRUPT_RECORD", `A corrupt record is filed under ${name}: ${corrupt.reason}`, { file: corrupt.file });
+      const orphan = s.fleet.records.find((r) => sameName(r.name, name) || sameName(r.record.avd, name));
+      if (orphan?.record.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { lease: orphan.record.id });
+      if (orphan) fail("LEASE_RESERVED", `${name} has a record; run lease recover`, { record: orphan.record.id, recover: true });
+      // An emulator of that name may still run (deleted while running, or another AVD home).
+      s.see.refresh();
+      if ((await s.see.adb()).some((entry) => sameName(entry.name, name)) || (await s.see.ps()).some((entry) => Observation.avdArgs(entry.args).some((arg) => sameName(arg, name)))) {
+        fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
+      }
+      if (operation === "delete") fail("EMULATOR_NOT_FOUND", `AVD ${name} does not exist`, { name });
+    }
+    if (creating || (operation === "replace" && !same(path))) {
+      // The directory avdmanager will write, deleting what is there on a replace, must
+      // belong to no other AVD, record or emulator.
+      const user = avds.find((a) => same(a.path));
+      if (user) fail("INVALID_ARGUMENT", `${target} is the directory of ${user.name}`, { avd: user.name, path: target });
+      await this.reconcile(s, target);
+      this.conflictCheck(s, target);
+      if (s.of(target).records.length || s.fleet.records.some((r) => same(r.record.path))) fail("LEASE_RESERVED", `${target} has a record`, { path: target });
+      if (await s.see.isRunning(target, s.records)) fail("EMULATOR_ALREADY_RUNNING", `${target} is in use`);
+    }
+    const stored = avd ? s.of(avd.path).records[0] : undefined;
+    const record = stored?.record;
+    if (operation === "create" && avd) fail("ANDROID_AVD_ALREADY_EXISTS", `AVD ${name} already exists; set replace only to discard its data`, { name });
+    if (record?.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { lease: record.id });
+    if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} is reserved`, { record: record.id });
+    if (avd && (await s.see.isRunning(avd.path, s.records))) fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
+    return { creating, path, stored };
+  }
+
+  /**
+   * A guarded avdmanager create, replace or delete, run as a held command. After a
+   * successful create or replace, `configure` edits the resulting AVD directory in the
+   * same section, so no start sees the SDK defaults; if it fails after a fresh create,
+   * `rollbackArgs` deletes the new AVD as a recorded held command in that section too.
+   */
+  async sdkMutation(operation: "create" | "replace" | "delete", name: string, program: string, args: string[],
+    options: { configure?: (path: string) => Promise<void>; rollbackArgs?: string[] } = {}) {
     return this.section(async (s, avds) => {
-      const avd = findAvd(avds, name);
-      // A replace of a name that is not an AVD creates it: it gets create's checks.
-      const creating = !avd && operation !== "delete";
-      // Create and replace write `<avd home>/<name>.avd`, whatever an existing `.ini` says;
-      // a path argument would put it where the package cannot check it.
-      if (operation !== "delete" && args.some((arg) => arg === "-p" || arg === "--path" || arg.startsWith("--path="))) {
-        fail("INVALID_ARGUMENT", "A guarded create places the AVD in the AVD home; a path argument is not supported");
+      const { creating, path, stored } = await this.sdkChecks(s, avds, operation, name, args);
+      const { result, settled } = await this.heldSdkRecorded(s, operation, name, path, stored, program, args);
+      // A kept record (survivors in the group, or inconsistent files) is not a finished
+      // mutation, whatever the command's exit status: nothing is configured on top of it.
+      if (!settled) {
+        fail("LEASE_NOT_GONE", `${operation} ${name} finished, but its writer or the AVD files are not confirmed settled; the record is kept`, {
+          name, recover: true, exitCode: result.exitCode, groupSurvivors: result.groupSurvivors ?? 0, exitReported: result.exitReported !== false,
+        });
       }
-      const target = this.host.realPath(`${this.deps.avdHome.replace(/\/+$/, "")}/${name}.avd`);
-      // APFS is case-insensitive by default: compare directories without regard to case.
-      const same = (path: string) => path.toLowerCase() === target.toLowerCase();
-      const path = avd?.path ?? (creating ? target : `/nonexistent-avd/${name}`);
-      if (avd) {
-        await this.reconcile(s, avd.path);
-        this.conflictCheck(s, avd.path);
-      }
-      if (!avd) {
-        // No AVD has this name: records filed under it (or naming it) are orphans, which
-        // only recover's barrier may clear, and a corrupt one is for the operator.
-        const corrupt = s.fleet.corrupt.find((c) => sameName(c.name, name));
-        if (corrupt) fail("LEASE_CORRUPT_RECORD", `A corrupt record is filed under ${name}: ${corrupt.reason}`, { file: corrupt.file });
-        const orphan = s.fleet.records.find((r) => sameName(r.name, name) || sameName(r.record.avd, name));
-        if (orphan?.record.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { lease: orphan.record.id });
-        if (orphan) fail("LEASE_RESERVED", `${name} has a record; run lease recover`, { record: orphan.record.id, recover: true });
-        // An emulator of that name may still run (deleted while running, or another AVD home).
-        s.see.refresh();
-        if ((await s.see.adb()).some((entry) => sameName(entry.name, name)) || (await s.see.ps()).some((entry) => Observation.avdArgs(entry.args).some((arg) => sameName(arg, name)))) {
-          fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
+      if (result.ok && result.exitCode === 0 && options.configure) {
+        const made = findAvd(await this.host.avds(), name);
+        try {
+          if (!made) fail("ANDROID_AVD_CREATE_FAILED", `${operation} reported success but ${name} is not an AVD`, { name });
+          await options.configure(made.path);
+        } catch (error) {
+          if (!creating || !made || !options.rollbackArgs) throw error;
+          const cleanup = await this.heldSdkRecorded(s, "delete", name, made.path, undefined, program, options.rollbackArgs).then(
+            ({ result: r, settled: done }) => ({ attempted: true, succeeded: r.ok && r.exitCode === 0 && done, recover: !done }),
+            (cause: unknown) => ({ attempted: true, succeeded: false, recover: true, error: (cause as { message?: string }).message ?? String(cause) }));
+          const failure = error as { code?: string; message?: string; details?: Record<string, unknown> };
+          throw { code: failure.code ?? "ANDROID_AVD_CREATE_FAILED", message: failure.message ?? `Failed to configure ${name}`, details: { ...(failure.details ?? {}), name, cleanup } };
         }
       }
-      if (creating || (operation === "replace" && !same(path))) {
-        // The directory avdmanager will write, deleting what is there on a replace, must
-        // belong to no other AVD, record or emulator.
-        const user = avds.find((a) => same(a.path));
-        if (user) fail("INVALID_ARGUMENT", `${target} is the directory of ${user.name}`, { avd: user.name, path: target });
-        await this.reconcile(s, target);
-        this.conflictCheck(s, target);
-        if (s.of(target).records.length || s.fleet.records.some((r) => same(r.record.path))) fail("LEASE_RESERVED", `${target} has a record`, { path: target });
-        if (await s.see.isRunning(target, s.records)) fail("EMULATOR_ALREADY_RUNNING", `${target} is in use`);
-      }
-      const stored = avd ? s.of(avd.path).records[0] : undefined;
-      const record = stored?.record;
-      if (operation === "create" && avd) fail("INVALID_ARGUMENT", `${name} already exists`);
-      if (record?.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { lease: record.id });
-      if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} is reserved`, { record: record.id });
-      if (avd && (await s.see.isRunning(avd.path, s.records))) fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
-      const now = this.host.now();
-      const hostBoot = await s.see.hostBoot();
-      let sdk: Extract<LeaseFileRecord, { kind: "sdk" }> | undefined;
-      // The record is written once the helper reports real identities, before it is
-      // granted permission: nothing runs before then, so a helper that fails to report
-      // leaves no record behind.
-      const result = await s.lock.heldSdk(program, args, (helper, child, pgid) => {
-        sdk = {
-          schema: 2, kind: "sdk", id: `res-${this.host.randomHex()}`, avd: name, path, state: "writing", endpoint: this.host.endpoint.key,
-          note: null, createdAt: iso(now), updatedAt: iso(now), operation, name, helper, child, pgid, hostBoot,
-        };
-        s.replace(stored, sdk);
-      }, { ANDROID_AVD_HOME: this.deps.avdHome });
-      // Reconcile the AVD files: an inconsistent result keeps the record for recover to report.
-      // Members left in the group after hold's kills may still write: keep the record for
-      // R4 and recover. Otherwise the writer is gone; consistent files remove the record.
-      // A missing exit report (the helper was killed, or a wait failed) proves nothing about the writer.
-      if (sdk && !result.groupSurvivors && result.exitReported !== false && (await (this.deps.sdkFilesConsistent ?? (async () => true))(sdk))) s.remove(s.require(sdk.id));
-      if (result.timedOut) fail("LEASE_COMMAND_TIMEOUT", `${operation} ${name} reached its time limit and was terminated`, { recover: !!(sdk && s.find(sdk.id)) });
       return result;
     });
+  }
+
+  /**
+   * Runs one SDK command under `hold` with its `sdk` record. The record is written once
+   * the helper reports real identities, before it is granted permission: nothing runs
+   * before then, so a helper that fails to report leaves no record behind. `settled` is
+   * true when the record was removed: the writer is gone and the files are consistent.
+   */
+  private async heldSdkRecorded(s: Section, operation: "create" | "replace" | "delete", name: string, path: string, stored: StoredRecord | undefined, program: string, args: string[]) {
+    const now = this.host.now();
+    const hostBoot = await s.see.hostBoot();
+    let sdk: Extract<LeaseFileRecord, { kind: "sdk" }> | undefined;
+    const result = await s.lock.heldSdk(program, args, (helper, child, pgid) => {
+      sdk = {
+        schema: 2, kind: "sdk", id: `res-${this.host.randomHex()}`, avd: name, path, state: "writing", endpoint: this.host.endpoint.key,
+        note: null, createdAt: iso(now), updatedAt: iso(now), operation, name, helper, child, pgid, hostBoot,
+      };
+      s.replace(stored, sdk);
+    }, { ANDROID_AVD_HOME: this.deps.avdHome });
+    // Reconcile the AVD files: an inconsistent result keeps the record for recover to report.
+    // Members left in the group after hold's kills may still write: keep the record for
+    // R4 and recover. Otherwise the writer is gone; consistent files remove the record.
+    // A missing exit report (the helper was killed, or a wait failed) proves nothing about the writer.
+    if (sdk && !result.groupSurvivors && result.exitReported !== false && (await (this.deps.sdkFilesConsistent ?? (async () => true))(sdk))) s.remove(s.require(sdk.id));
+    if (result.timedOut) fail("LEASE_COMMAND_TIMEOUT", `${operation} ${name} reached its time limit and was terminated`, { recover: !!(sdk && s.find(sdk.id)) });
+    return { result, settled: !!sdk && !s.find(sdk.id) };
   }
 
   // --- pinned targets ---------------------------------------------------------
 
   async pinTarget(from: { lease: string } | { serial: string } | { handle: { avd: string; path: string; serial: string; launch: ProcessIdentity & { pgid: number } } }) {
-    // The lease's device check runs in its own section first (sections never nest).
-    if ("lease" in from) await this.check({ lease: from.lease });
     return this.section(async (s, avds) => {
       if ("lease" in from) {
-        const { record } = this.leaseOf(s, from.lease);
-        await this.reconcile(s, record.path);
-        this.conflictCheck(s, record.path);
-        if (record.state !== "ready") fail("LEASE_TARGET_CHANGED", `Lease ${record.id} is ${record.state}`);
+        // The device check and the issue of the target happen in one section.
+        await this.reconcile(s, this.leaseOf(s, from.lease).record.path);
+        const { record } = await this.verifyHeld(s, avds, { lease: from.lease });
         return { avd: record.avd, path: record.path, serial: record.serial, session: record.session!, authority: { lease: record.id } as { lease: string } | { unleased: true; launch?: ProcessIdentity & { pgid: number } } };
       }
       if ("handle" in from) {
@@ -1181,7 +1281,7 @@ export class LeaseEngine {
   }
 
   async writeDeviceSetting(target: Awaited<ReturnType<LeaseEngine["pinTarget"]>>, setting: { namespace: "system" | "secure" | "global"; key: string; value: string }) {
-    if (!/^[A-Za-z0-9_.]+$/.test(setting.key) || !/^[A-Za-z0-9_.:,/ -]*$/.test(setting.value)) fail("INVALID_ARGUMENT", "Unsupported setting key or value");
+    validateDeviceSetting(setting);
     return this.section(async (s) => {
       const changed = () => fail("LEASE_TARGET_CHANGED", `${target.serial} no longer matches the pinned target`);
       await this.reconcile(s, target.path);
@@ -1191,6 +1291,7 @@ export class LeaseEngine {
         if (!r || r.kind !== "lease" || r.state !== "ready" || Date.parse(r.expiresAt) <= this.host.now()) return changed();
         this.conflictCheck(s, r.path);
         this.endpointCheck(r);
+        if (r.path !== target.path || r.serial !== target.serial || !r.session || !sameSession(r.session, target.session)) changed();
       } else {
         if (s.of(target.path).records.length || s.of(target.path).corrupt.length || this.claimedElsewhere(s, target.serial, target.avd)) changed();
         if (target.authority.launch && !(await s.see.matches(target.authority.launch))) changed();

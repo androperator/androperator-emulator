@@ -920,7 +920,7 @@ describe("engine review round 1", () => {
   test("an SDK command that leaves inconsistent AVD files keeps its record for recover", async () => {
     host.addAvd("Pixel");
     engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]), avdHome: "/avds", sdkFilesConsistent: async () => false });
-    await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]);
+    await rejects(engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]), "LEASE_NOT_GONE");
     const saved = record("Pixel") as Record<string, any>;
     assert.equal(saved.kind, "sdk");
     assert.deepEqual([saved.helper.pid, saved.child.pid, saved.pgid], [77, 78, 77]);
@@ -1068,7 +1068,8 @@ describe("engine review round 1", () => {
   test("an SDK command whose group still has members after hold exits keeps its record", async () => {
     host.addAvd("Pixel");
     host.sdkGroupSurvivors = 1;
-    await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]);
+    const error = await rejects(engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]), "LEASE_NOT_GONE");
+    assert.deepEqual([(error.details as { recover: boolean }).recover, (error.details as { groupSurvivors: number }).groupSurvivors], [true, 1]);
     assert.equal(record("Pixel").kind, "sdk");
   });
 
@@ -1134,7 +1135,7 @@ describe("engine review round 1", () => {
     // A path argument would place the AVD where the package cannot check it.
     await rejects(engine.sdkMutation("create", "Z", "/sdk/avdmanager", ["create", "avd", "-n", "Z", "-p", "/avds/X.avd"]), "INVALID_ARGUMENT");
     host.sdkGroupSurvivors = 1;
-    await engine.sdkMutation("create", "Fresh", "/sdk/avdmanager", ["create", "avd", "-n", "Fresh"]);
+    await rejects(engine.sdkMutation("create", "Fresh", "/sdk/avdmanager", ["create", "avd", "-n", "Fresh"]), "LEASE_NOT_GONE");
     assert.equal((record("Fresh") as { path: string }).path, "/avds/Fresh.avd");
   });
 
@@ -1158,7 +1159,7 @@ describe("engine review round 1", () => {
   test("a guarded replace refuses a path argument, and records the directory it will write", async () => {
     await rejects(engine.sdkMutation("replace", "Z", "/sdk/avdmanager", ["create", "avd", "--force", "-n", "Z", "--path", "/avds/Y.avd"]), "INVALID_ARGUMENT");
     host.sdkGroupSurvivors = 1;
-    await engine.sdkMutation("replace", "Fresh", "/sdk/avdmanager", ["create", "avd", "--force", "-n", "Fresh"]);
+    await rejects(engine.sdkMutation("replace", "Fresh", "/sdk/avdmanager", ["create", "avd", "--force", "-n", "Fresh"]), "LEASE_NOT_GONE");
     assert.equal((record("Fresh") as { path: string }).path, "/avds/Fresh.avd");
   });
 
@@ -1214,7 +1215,7 @@ describe("engine review round 1", () => {
   test("an SDK command whose helper gave no exit report keeps its record", async () => {
     host.addAvd("Pixel");
     host.sdkNoExitReport = true;
-    await engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]);
+    await rejects(engine.sdkMutation("delete", "Pixel", "/sdk/avdmanager", ["delete", "avd", "-n", "Pixel"]), "LEASE_NOT_GONE");
     assert.equal(record("Pixel").kind, "sdk");
   });
 
@@ -1246,13 +1247,13 @@ describe("engine review round 1", () => {
 
   test("a guarded start or storage edit of an AVD that does not exist is EMULATOR_NOT_FOUND", async () => {
     await rejects(engine.startOrdinary({ name: "Missing" }), "EMULATOR_NOT_FOUND");
-    await rejects(engine.storageEdit("Missing", () => undefined), "EMULATOR_NOT_FOUND");
+    await rejects(engine.storageEdit("Missing", async () => undefined), "EMULATOR_NOT_FOUND");
   });
 
   test("an emulator started under a differently cased name is that AVD running", async () => {
     host.addAvd("Pixel_9");
     host.runEmulator("pixel_9", 5556);
-    await rejects(engine.storageEdit("Pixel_9", () => undefined), "EMULATOR_ALREADY_RUNNING");
+    await rejects(engine.storageEdit("Pixel_9", async () => undefined), "EMULATOR_ALREADY_RUNNING");
     await rejects(engine.sdkMutation("delete", "Pixel_9", "/sdk/avdmanager", []), "EMULATOR_ALREADY_RUNNING");
     const stopped = await engine.stopOrdinary({ serial: "emulator-5556" });
     assert.equal(stopped.stopped, true);
@@ -1355,8 +1356,9 @@ describe("spec audit", () => {
   test("an ordinary start whose guest stays offline is registered, not killed", async () => {
     host.addAvd("Pixel");
     host.at(1, () => { host.emulator("emulator-5554")!.offline = true; });
-    const started = await engine.startOrdinary({ name: "Pixel", bootTimeoutSeconds: 30 });
-    assert.deepEqual([started.started, started.serial, host.kills, records()], [true, "emulator-5554", [], []]);
+    // It never finishes booting, but it registered: it is left running, with no record.
+    await rejects(engine.startOrdinary({ name: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    assert.deepEqual([host.emulators.length, host.kills, records()], [1, [], []]);
   });
 
   /** A failed lease whose launch is alive, never registered, and whose AVD is gone. */
@@ -1383,7 +1385,7 @@ describe("spec audit", () => {
     test(`recover reports an SDK record whose writer cannot be inspected (${orphan ? "orphan" : "AVD"})`, async () => {
       host.addAvd("Pixel");
       host.sdkGroupSurvivors = 1;
-      await engine.sdkMutation("replace", "Pixel", "/sdk/avdmanager", []);
+      await rejects(engine.sdkMutation("replace", "Pixel", "/sdk/avdmanager", []), "LEASE_NOT_GONE");
       const before = record("Pixel");
       if (orphan) host.avdList = [];
       host.procinfoFails = true;
@@ -1526,5 +1528,237 @@ describe("spec audit", () => {
     await rejects(acquire({ avd: "Pixel" }), "ADB_QUERY_FAILED");
     host.processes = []; // its process is gone from ps: nothing says what it was
     await rejects(acquire({ avd: "Pixel" }), "ADB_QUERY_FAILED");
+  });
+});
+
+describe("phase 3: authority checks stay with their action", () => {
+  test("stop --lease with another serial refuses inside the release and keeps the lease", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    await rejects(engine.stopOrdinary({ lease: lease.lease, serial: "emulator-5598" }), "LEASE_WRONG_DEVICE");
+    assert.equal(record("Pixel").state, "ready");
+    assert.equal(host.kills.length, 0);
+  });
+
+  test("start --lease restarts a stopped leased AVD headless, as lease restart does", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    host.emulators = [];
+    host.processes = host.processes.filter((p) => !p.args.includes("Pixel"));
+    const started = await engine.startOrdinary({ name: "Pixel", lease: lease.lease });
+    assert.equal(started.started, true);
+    assert.ok(host.launches.at(-1)!.request.args.includes("-no-window"));
+  });
+
+  test("start --lease of another AVD refuses without touching the lease's emulator", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("Other");
+    const lease = await acquire({ avd: "Pixel" });
+    await rejects(engine.startOrdinary({ name: "Other", lease: lease.lease }), "LEASE_WRONG_DEVICE");
+    assert.equal(host.launches.length, 1);
+    assert.equal(host.kills.length, 0);
+  });
+
+  test("a lease target is refused once the lease restarted onto a new boot", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    const target = await engine.pinTarget({ lease: lease.lease });
+    await engine.restart({ lease: lease.lease });
+    await rejects(engine.writeDeviceSetting(target, { namespace: "global", key: "k", value: "v" }), "LEASE_TARGET_CHANGED");
+  });
+
+  test("a settings write checks the namespace at run time", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    const target = await engine.pinTarget({ lease: lease.lease });
+    await rejects(engine.writeDeviceSetting(target, { namespace: "bogus; reboot" as "global", key: "k", value: "v" }), "INVALID_ARGUMENT");
+  });
+});
+
+describe("phase 3: guarded ordinary start", () => {
+  test("refuses an option off the allowlist before anything, even when the AVD already runs", async () => {
+    host.addAvd("Pixel");
+    host.runEmulator("Pixel", 5556);
+    await rejects(engine.startOrdinary({ name: "Pixel", options: ["-port", "5560"] }), "LEASE_OPTION_REFUSED");
+    await rejects(engine.startOrdinary({ name: "Pixel", mode: "warm" as "cold" }), "INVALID_ARGUMENT");
+  });
+
+  test("waits for the boot to complete before reporting booted", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { bootAfterMs: 60_000 };
+    const before = host.now();
+    const started = await engine.startOrdinary({ name: "Pixel" });
+    assert.deepEqual([started.booted, started.started], [true, true]);
+    assert.ok(host.now() - before >= 60_000);
+    assert.equal(host.emulator(started.serial)!.booted, true);
+  });
+
+  test("a registered start that never finishes booting is EMULATOR_BOOT_TIMEOUT", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { bootAfterMs: null };
+    await rejects(engine.startOrdinary({ name: "Pixel", bootTimeoutSeconds: 60 }), "EMULATOR_BOOT_TIMEOUT");
+  });
+
+  test("an already running AVD is reported booted only once it has booted", async () => {
+    host.addAvd("Pixel");
+    const emulator = host.runEmulator("Pixel", 5556, { booted: false });
+    host.at(30_000, () => { emulator.booted = true; });
+    const started = await engine.startOrdinary({ name: "Pixel" });
+    assert.deepEqual([started.serial, started.booted, started.started], ["emulator-5556", true, false]);
+  });
+
+  /** Runs `takeover` the first time a boot wait sleeps, when no lock is held. */
+  const duringWait = (takeover: () => Promise<void> | void) => {
+    const sleep = host.sleep.bind(host);
+    host.sleep = async (ms) => {
+      host.sleep = sleep;
+      await takeover();
+      await sleep(ms);
+    };
+  };
+
+  test("a start waiting on a running AVD never returns the emulator another caller leased on its serial", async () => {
+    host.addAvd("Pixel");
+    const emulator = host.runEmulator("Pixel", 5554, { booted: false });
+    let leased: string | undefined;
+    duringWait(async () => {
+      host.stopEmulator(emulator);
+      leased = (await acquire({ avd: "Pixel" })).serial;
+    });
+    await rejects(engine.startOrdinary({ name: "Pixel" }), "LEASE_HELD");
+    assert.equal(leased, "emulator-5554");
+  });
+
+  test("a start waiting on a running AVD fails when another emulator process replaced it", async () => {
+    host.addAvd("Pixel");
+    const emulator = host.runEmulator("Pixel", 5554, { booted: false });
+    duringWait(() => {
+      host.stopEmulator(emulator);
+      host.runEmulator("Pixel", 5554);
+    });
+    await rejects(engine.startOrdinary({ name: "Pixel" }), "EMULATOR_START_FAILED");
+  });
+
+  /** Both ways a start waits for boot: its own launch, or an emulator already running. */
+  for (const launched of [true, false]) {
+    const kind = launched ? "launched" : "already running";
+    const prepare = () => {
+      host.addAvd("Pixel");
+      if (launched) host.nextLaunch = { bootAfterMs: 60_000 };
+      else {
+        const emulator = host.runEmulator("Pixel", 5554, { booted: false });
+        host.at(60_000, () => { emulator.booted = true; });
+      }
+    };
+    /** Runs `action` once, unlocked, when the emulator is registered and no record is left. */
+    const onceRegistered = (action: () => Promise<unknown>) => {
+      const sleep = host.sleep.bind(host);
+      host.sleep = async (ms) => {
+        if (host.emulator("emulator-5554") && !readdirSync(join(root, "leases")).some((file) => file.endsWith(".json"))) {
+          host.sleep = sleep;
+          await action();
+        }
+        await sleep(ms);
+      };
+    };
+
+    test(`a start waiting for its ${kind} emulator refuses when another caller leases that same emulator`, async () => {
+      prepare();
+      let lease: string | undefined;
+      onceRegistered(async () => { lease = (await acquire({ avd: "Pixel", takeRunning: true })).lease; });
+      const error = await rejects(engine.startOrdinary({ name: "Pixel" }), "LEASE_HELD");
+      assert.ok(lease);
+      assert.equal((error.details as { lease: string }).lease, lease);
+      assert.equal(record("Pixel").id, lease, "the lease is untouched");
+    });
+
+    test(`a start returns its ${kind} emulator and drops the idle record a finished lease left`, async () => {
+      prepare();
+      let released = false;
+      onceRegistered(async () => {
+        const { lease } = await acquire({ avd: "Pixel", takeRunning: true });
+        await engine.release({ lease });
+        released = true;
+      });
+      assert.equal((await engine.startOrdinary({ name: "Pixel" })).serial, "emulator-5554");
+      assert.ok(released);
+      assert.deepEqual(readdirSync(join(root, "leases")).filter((file) => file.endsWith(".json")), []);
+      await rejects(acquire({ avd: "Pixel" }), "LEASE_RUNNING_UNLEASED");
+    });
+
+    test(`a start refuses its ${kind} emulator when a stop of it is unfinished`, async () => {
+      prepare();
+      onceRegistered(async () => {
+        host.emulator("emulator-5554")!.survivesKill = true;
+        await rejects(engine.stopOrdinary({ serial: "emulator-5554" }), "LEASE_NOT_GONE");
+      });
+      await rejects(engine.startOrdinary({ name: "Pixel" }), "LEASE_RESERVED");
+      assert.equal((record("Pixel") as { state: string }).state, "stopping");
+    });
+  }
+});
+
+describe("phase 3: SDK mutations", () => {
+  const avdmanager = "/sdk/avdmanager";
+  const createArgs = (name: string) => ["create", "avd", "--name", name, "--package", "img", "--device", "pixel"];
+
+  test("a replace of a name that is not an AVD gets create's directory checks", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    void lease;
+    // A record already claims /avds/Fresh.avd (filed under another name).
+    const claim = { ...record("Pixel"), avd: "Elsewhere", id: "0123abcd", path: "/avds/Fresh.avd" };
+    writeFileSync(join(root, "leases", "Elsewhere.json"), JSON.stringify(claim));
+    await rejects(engine.sdkMutation("replace", "Fresh", avdmanager, ["create", "avd", "--force", "--name", "Fresh"]), "LEASE_RESERVED");
+    assert.deepEqual(host.sdkCommands, []);
+  });
+
+  test("create configures the new AVD in the same section", async () => {
+    host.sdkEffect = (_program, args) => { if (args[0] === "create") host.addAvd("Fresh"); };
+    const seen: string[] = [];
+    await engine.sdkMutation("create", "Fresh", avdmanager, createArgs("Fresh"), { configure: async (path) => { seen.push(path); } });
+    assert.deepEqual(seen, ["/avds/Fresh.avd"]);
+    assert.equal(records().length, 0);
+  });
+
+  test("a failed configure after a fresh create deletes the new AVD under the lock and keeps the cause", async () => {
+    host.sdkEffect = (_program, args) => {
+      if (args[0] === "create") host.addAvd("Fresh");
+      if (args[0] === "delete") host.avdList = host.avdList.filter((a) => a.name !== "Fresh");
+    };
+    const error = await rejects(engine.sdkMutation("create", "Fresh", avdmanager, createArgs("Fresh"), {
+      configure: async () => { throw { code: "ANDROID_AVD_CREATE_FAILED", message: "config.ini is not writable" }; },
+      rollbackArgs: ["delete", "avd", "--name", "Fresh"],
+    }), "ANDROID_AVD_CREATE_FAILED");
+    assert.equal(error.message, "config.ini is not writable");
+    assert.deepEqual((error.details as { cleanup: unknown }).cleanup, { attempted: true, succeeded: true, recover: false });
+    assert.deepEqual(host.sdkCommands.map((args) => args[0]), ["create", "delete"]);
+    assert.equal(records().length, 0);
+  });
+
+  test("a create whose writer is not confirmed gone fails and configures nothing on top of it", async () => {
+    host.sdkEffect = (_program, args) => { if (args[0] === "create") host.addAvd("Fresh"); };
+    host.sdkGroupSurvivors = 1;
+    let configured = false;
+    await rejects(engine.sdkMutation("create", "Fresh", avdmanager, createArgs("Fresh"), { configure: async () => { configured = true; }, rollbackArgs: ["delete", "avd", "--name", "Fresh"] }), "LEASE_NOT_GONE");
+    assert.equal(configured, false);
+    assert.deepEqual(host.sdkCommands.map((args) => args[0]), ["create"]);
+    assert.equal(record("Fresh").kind, "sdk");
+  });
+
+  test("a create whose files are inconsistent fails and keeps the record for recover", async () => {
+    engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]), avdHome: "/avds", sdkFilesConsistent: async () => false });
+    host.sdkEffect = (_program, args) => { if (args[0] === "create") host.addAvd("Fresh"); };
+    await rejects(engine.sdkMutation("create", "Fresh", avdmanager, createArgs("Fresh"), { configure: async () => undefined }), "LEASE_NOT_GONE");
+    assert.equal(record("Fresh").kind, "sdk");
+  });
+
+  test("a failed configure of a replaced AVD does not delete it", async () => {
+    host.addAvd("Pixel");
+    await rejects(engine.sdkMutation("replace", "Pixel", avdmanager, ["create", "avd", "--force", "--name", "Pixel"], {
+      configure: async () => { throw { code: "ANDROID_AVD_CREATE_FAILED", message: "nope" }; },
+      rollbackArgs: ["delete", "avd", "--name", "Pixel"],
+    }), "ANDROID_AVD_CREATE_FAILED");
+    assert.deepEqual(host.sdkCommands.map((args) => args[0]), ["create"]);
   });
 });

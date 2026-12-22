@@ -4,17 +4,16 @@ import { homedir } from "node:os";
 import { join, isAbsolute, resolve, dirname } from "node:path";
 import type { RuntimeConfig } from "./runtimeConfig.js";
 import { runAndroidSdkTool } from "./hostToolClient.js";
+import { leaseBackend } from "./lease/backend.js";
+import { avdHomeFrom, leaseAvdHome } from "./lease/discovery.js";
 import { validateAvdName } from "./validation.js";
 import type { ConfiguredAvd } from "./types.js";
 
 type IniMap = Record<string, string>;
 
+/** The AVD home of guarded operations; unleased, the default is under $HOME, as for the SDK tools. */
 export function getAvdRoot(): string {
-  const androidAvdHome = process.env.ANDROID_AVD_HOME;
-  if (typeof androidAvdHome === "string" && androidAvdHome.trim().length > 0) {
-    return androidAvdHome.trim();
-  }
-  return join(homedir(), ".android", "avd");
+  return leaseBackend().platformSupported() ? leaseAvdHome() : avdHomeFrom(process.env, homedir());
 }
 
 function parseIni(contents: string): IniMap {

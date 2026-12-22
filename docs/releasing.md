@@ -41,7 +41,8 @@ To retry a failed publication, manually run `publish-npm.yml` with the existing 
 Published versions cannot be overwritten; retries are for versions not yet published.
 Published archives do not include the lease helper yet. Before the first release that
 uses leases, the publish workflow must pack with `--with-helper` on macOS arm64 and
-publish that archive.
+publish that archive. Until it does, a release pack (`RELEASE_TAG` set) without the
+helper fails.
 
 The main Androperator CLI includes the emulator library. The standalone
 `androperator-emulator` command is an optional installation.

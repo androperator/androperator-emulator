@@ -1,8 +1,9 @@
 import { validateAvdName, validateSystemImage } from "./validation.js";
 // Ported from Androperator; adaptations recorded in docs/provenance.md.
 import { setTimeout as delay } from "node:timers/promises";
-import { readFile, writeFile } from "node:fs/promises";
-import { runAdb, listDevices } from "./adbClient.js";
+import { open, readFile, rename, rm, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { listDevices } from "./adbClient.js";
 import type { RuntimeConfig } from "./runtimeConfig.js";
 import { runAndroidSdkTool } from "./hostToolClient.js";
 import { type EmulatorError, ERROR_CODES } from "./errors.js";
@@ -14,6 +15,8 @@ import {
 } from "./constants.js";
 import { getAvdConfigPath, inspectConfiguredAvd } from "./configuredAvds.js";
 import { isEmulatorBooted, resolveRunningEmulatorByName } from "./runningEmulators.js";
+import { requireExecutable } from "./lease/executable.js";
+import { connect } from "./lease/guard.js";
 
 function buildError(
   code: EmulatorError["code"],
@@ -61,9 +64,19 @@ async function setAvdConfigValue(path: string, key: string, value: string): Prom
       lines.push(line);
     }
   }
+  // Written beside it and renamed over it, so a reader never sees a partial file.
+  const temporary = `${path}.${process.pid}.tmp`;
   try {
-    await writeFile(path, lines.join("\n"), "utf8");
+    const file = await open(temporary, "w", (await stat(path)).mode & 0o777);
+    try {
+      await file.writeFile(lines.join("\n"), "utf8");
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(temporary, path);
   } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined);
     throw buildError(
       ERROR_CODES.ANDROID_AVD_CREATE_FAILED,
       `Failed to write AVD config at ${path}`,
@@ -72,11 +85,24 @@ async function setAvdConfigValue(path: string, key: string, value: string): Prom
   }
 }
 
+/** Guarded storage edit: on a supported Mac it runs in a lock section and refuses a leased, reserved or running AVD. */
 export async function setAvdDataPartitionSize(
+  config: RuntimeConfig,
   name: string,
   size: string
 ): Promise<void> {
-  await setAvdConfigValue(await getAvdConfigPath(name), "disk.dataPartition.size", normalizeEmulatorDataPartitionSize(size));
+  validateAvdName(name);
+  const normalized = normalizeEmulatorDataPartitionSize(size);
+  const guarded = await connect(config);
+  if (guarded) {
+    await guarded.engine.storageEdit(name, (path) => writeDataPartitionSize(path, normalized));
+    return;
+  }
+  await setAvdConfigValue(await getAvdConfigPath(name), "disk.dataPartition.size", normalized);
+}
+
+function writeDataPartitionSize(avdDirectory: string, size: string): Promise<void> {
+  return setAvdConfigValue(join(avdDirectory, "config.ini"), "disk.dataPartition.size", size);
 }
 
 async function deleteCreatedAvdAfterFailedConfigUpdate(
@@ -176,33 +202,41 @@ export async function createAvd(
   const deviceProfile = options.deviceProfile;
   const dataPartitionSize = normalizeEmulatorDataPartitionSize(options.dataPartitionSize);
   validateAvdName(options.name);
-  const existedBeforeCreate = (await inspectConfiguredAvd(options.name)).exists;
-
   validateSystemImage(systemImage);
   if (!deviceProfile.trim() || deviceProfile.startsWith("-")) {
     throw buildError(ERROR_CODES.INVALID_ARGUMENT, "deviceProfile must be a nonblank hardware profile ID");
   }
-  if (existedBeforeCreate) {
-    if (!options.replace) throw buildError(ERROR_CODES.ANDROID_AVD_ALREADY_EXISTS, `AVD ${options.name} already exists; set replace only to discard its data`, { name: options.name });
-    await assertAvdStopped(config, options.name);
-  }
-  await ensureSystemImageInstalled(config, systemImage, { acceptLicenses: options.acceptLicenses });
-  const result = await runAndroidSdkTool(
-    config,
-    "avdmanager",
-    ["create", "avd", ...(options.replace ? ["--force"] : []), "--name", options.name, "--package", systemImage, "--device", deviceProfile],
-    { timeoutMs: 120_000, input: "no\n" }
-  );
-  if (result.code !== 0) {
-    throw buildError(
-      ERROR_CODES.ANDROID_AVD_CREATE_FAILED,
-      result.stderr || "Failed to create Android Virtual Device",
-      { name: options.name, systemImage, deviceProfile }
-    );
+  // On a supported Mac this refuses (missing helper) before any download.
+  const guarded = await connect(config);
+  const args = ["create", "avd", ...(options.replace ? ["--force"] : []), "--name", options.name, "--package", systemImage, "--device", deviceProfile];
+  const createFailed = (stderr: string) => buildError(ERROR_CODES.ANDROID_AVD_CREATE_FAILED, stderr || "Failed to create Android Virtual Device", { name: options.name, systemImage, deviceProfile });
+
+  if (guarded) {
+    // Refuse before any download what the engine would refuse after it. The lock is not
+    // held while downloading, so the mutation checks again.
+    const operation = options.replace ? "replace" : "create";
+    const avdmanager = requireExecutable(config.avdmanagerPath);
+    await guarded.engine.checkSdkMutation(operation, options.name, args);
+    await ensureSystemImageInstalled(config, systemImage, { acceptLicenses: options.acceptLicenses });
+    const result = await guarded.engine.sdkMutation(operation, options.name, avdmanager, args, {
+      configure: (path) => writeDataPartitionSize(path, dataPartitionSize),
+      rollbackArgs: ["delete", "avd", "--name", options.name],
+    });
+    if (!result.ok || result.exitCode !== 0) throw createFailed(result.stderr?.trim() || result.stdout.trim());
+    return;
   }
 
+  const existedBeforeCreate = (await inspectConfiguredAvd(options.name)).exists;
+  if (existedBeforeCreate && !options.replace) {
+    throw buildError(ERROR_CODES.ANDROID_AVD_ALREADY_EXISTS, `AVD ${options.name} already exists; set replace only to discard its data`, { name: options.name });
+  }
+  if (existedBeforeCreate) await assertAvdStopped(config, options.name);
+  await ensureSystemImageInstalled(config, systemImage, { acceptLicenses: options.acceptLicenses });
+  const result = await runAndroidSdkTool(config, "avdmanager", args, { timeoutMs: 120_000, input: "no\n" });
+  if (result.code !== 0) throw createFailed(result.stderr);
+
   try {
-    await setAvdDataPartitionSize(options.name, dataPartitionSize);
+    await setAvdConfigValue(await getAvdConfigPath(options.name), "disk.dataPartition.size", dataPartitionSize);
   } catch (error) {
     if (!existedBeforeCreate) {
       await deleteCreatedAvdAfterFailedConfigUpdate(config, options.name, error);
@@ -211,14 +245,13 @@ export async function createAvd(
   }
 }
 
-export async function startAvd(
-  config: RuntimeConfig,
-  name: string,
-  extraArgs: string[] = []
-): Promise<void> {
+/**
+ * Spawns the emulator detached for an unleased start. Not exported from the package:
+ * public starts go through `startEmulator`, which validates the options.
+ */
+export async function spawnEmulator(config: RuntimeConfig, name: string, options: string[]): Promise<void> {
   validateAvdName(name);
-  const args = [`@${name}`, "-no-snapshot-load", "-no-boot-anim", ...extraArgs];
-  const child = config.runner.spawn(config.emulatorPath, args, {
+  const child = config.runner.spawn(config.emulatorPath, [`@${name}`, ...options], {
     detached: true,
     stdio: ["ignore", "ignore", "ignore"],
     shell: false,
@@ -275,41 +308,27 @@ export async function waitForBootCompletion(
   );
 }
 
-export async function stopAvd(config: RuntimeConfig, name: string): Promise<void> {
-  const running = await resolveRunningEmulatorByName(config, name);
-  if (!running) {
-    throw buildError(ERROR_CODES.EMULATOR_NOT_RUNNING, `Emulator ${name} is not running`, { name });
-  }
-
-  const result = await runAdb({ ...config, deviceId: running.serial }, ["emu", "kill"]);
-  if (result.code !== 0) {
-    throw buildError(
-      ERROR_CODES.EMULATOR_STOP_FAILED,
-      result.stderr || `Failed to stop emulator ${name}`,
-      { name, serial: running.serial }
-    );
-  }
-}
-
+/** Guarded delete: on a supported Mac it runs as a recorded held command under the lock. */
 export async function deleteAvd(config: RuntimeConfig, name: string): Promise<void> {
   validateAvdName(name);
-  await assertAvdStopped(config, name);
+  const guarded = await connect(config);
+  const deleteFailed = (stderr: string) => buildError(ERROR_CODES.EMULATOR_DELETE_FAILED, stderr || `Failed to delete emulator ${name}`, { name });
+  if (guarded) {
+    // Existence, records and running state are all checked under the lock.
+    const result = await guarded.engine.sdkMutation("delete", name, requireExecutable(config.avdmanagerPath), ["delete", "avd", "--name", name]);
+    if (!result.ok || result.exitCode !== 0) throw deleteFailed(result.stderr?.trim() || result.stdout.trim());
+    return;
+  }
 
+  await assertAvdStopped(config, name);
   const existing = await inspectConfiguredAvd(name);
   if (!existing.exists) {
     throw buildError(ERROR_CODES.EMULATOR_NOT_FOUND, `AVD ${name} does not exist`, { name });
   }
-
   const result = await runAndroidSdkTool(config, "avdmanager", ["delete", "avd", "--name", name], {
     timeoutMs: 60_000,
   });
-  if (result.code !== 0) {
-    throw buildError(
-      ERROR_CODES.EMULATOR_DELETE_FAILED,
-      result.stderr || `Failed to delete emulator ${name}`,
-      { name }
-    );
-  }
+  if (result.code !== 0) throw deleteFailed(result.stderr);
 }
 
 async function assertAvdStopped(config: RuntimeConfig, name: string): Promise<void> {

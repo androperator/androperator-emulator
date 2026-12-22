@@ -7,6 +7,10 @@ import { join } from "node:path";
 import { getDefaultRuntimeConfig } from "../runtimeConfig.js";
 import { inspectConfiguredAvd, listConfiguredAvds } from "../configuredAvds.js";
 import { FakeProcessRunner } from "./fakes/FakeProcessRunner.js";
+import { useUnleasedBackend } from "./fakes/leaseBackends.js";
+
+// Reads are the same on every host; only the default AVD home differs.
+useUnleasedBackend();
 
 async function writeAvd(homeDir: string, name: string, configIni: string, rootIni = ""): Promise<void> {
   const avdRoot = join(homeDir, ".android", "avd");
