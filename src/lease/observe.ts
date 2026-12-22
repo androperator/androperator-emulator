@@ -13,6 +13,7 @@ export interface Listed {
   state: string;
   /** The directory `avd name` resolved to, or null for an AVD this host does not define. */
   path: string | null;
+  /** The AVD's name; empty for a device that is no emulator (see `servedByOtherProgram`). */
   name: string;
 }
 
@@ -65,12 +66,36 @@ export class Observation {
       try {
         name = await this.host.avdName(device.serial);
       } catch (error) {
+        if (await this.servedByOtherProgram(device.serial)) {
+          listed.push({ serial: device.serial, state: device.state, name: "", path: null });
+          continue;
+        }
         cannotTell(`Could not identify the AVD running as ${device.serial}: ${(error as Error).message}`, { serial: device.serial });
       }
       listed.push({ serial: device.serial, state: device.state, name, path: await this.host.resolveAvd(name) });
     }
     this.listed = listed;
     return listed;
+  }
+
+  /**
+   * Is a serial without a working console served by a program that is no emulator (one
+   * that only registers with ADB under such a name, as DroidSim does)? Only when the one
+   * process listening on its ADB port is known and is neither QEMU nor running an AVD:
+   * an emulator whose console hangs still has its own process there.
+   */
+  private async servedByOtherProgram(serial: string): Promise<boolean> {
+    const port = portOfSerial(serial);
+    if (port === null) return false;
+    let pids: number[];
+    try {
+      pids = [...new Set(await this.host.listeners(port + 1))];
+    } catch {
+      return false; // the caller reports that it cannot identify the device
+    }
+    if (pids.length !== 1) return false;
+    const process = (await this.ps()).find((entry) => entry.pid === pids[0]);
+    return process !== undefined && !/qemu-system/.test(process.args) && Observation.avdArgs(process.args).length === 0;
   }
 
   async ps(): Promise<PsEntry[]> {

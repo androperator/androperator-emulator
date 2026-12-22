@@ -146,7 +146,12 @@ failure is an error ("cannot tell"), never "not running". An emulator ADB lists 
 cannot identify (its console does not answer `avd name`) makes every directory
 "cannot tell". An emulator whose console answers with a name that resolves to no
 AVD on this host is identified: it runs no local directory, so it makes no
-directory "cannot tell" and counts only toward orphans of that name.
+directory "cannot tell" and counts only toward orphans of that name. A listed serial
+without a working console is identified as **no emulator** (another program that
+registers with ADB under such a name, for example DroidSim) when exactly one process
+listens on its ADB port (console port + 1), `ps` shows that process, and it is neither
+QEMU nor runs an AVD. It runs no directory, its port stays taken, and `stop` and pins on
+it refuse `EMULATOR_UNKNOWN_AVD`.
 
 **Own launch alive** (a record whose launch reached `identified` and whose
 `hostBoot` equals the current host boot): the recorded PID matches the recorded

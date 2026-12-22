@@ -1500,4 +1500,31 @@ describe("spec audit", () => {
     assert.equal((await engine.release({ lease, stop: true })).stopped, true);
     assert.deepEqual(host.kills, [serial]);
   });
+
+  test("a program that is not an emulator blocks nothing but its own serial", async () => {
+    host.addAvd("Pixel");
+    host.simulators.push({ serial: "emulator-5554", process: host.spawnProcess("/opt/droidsim/apksim run", "/opt/droidsim/apksim") });
+    const { lease, serial } = await acquire({ avd: "Pixel" });
+    assert.equal(serial, "emulator-5556"); // its port stays taken
+    await engine.check({ lease });
+    assert.deepEqual((await engine.status()).avds.map((a) => [a.name, a.state]), [["Pixel", "leased"]]);
+    await rejects(engine.stopOrdinary({ serial: "emulator-5554" }), "EMULATOR_UNKNOWN_AVD");
+    await rejects(engine.pinTarget({ serial: "emulator-5554" }), "EMULATOR_UNKNOWN_AVD");
+    assert.deepEqual(host.kills, []);
+    // Which program serves it must be known: otherwise it could be a hung emulator.
+    host.lsofFails = true;
+    await rejects(engine.release({ lease }), "ADB_QUERY_FAILED");
+  });
+
+  test("a hung emulator whose console is dead is never taken for another program", async () => {
+    host.addAvd("Pixel");
+    host.addAvd("Other");
+    const emulator = host.runEmulator("Other", 5554);
+    emulator.consoleDead = true;
+    await rejects(acquire({ avd: "Pixel" }), "ADB_QUERY_FAILED");
+    emulator.process.args = "/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64"; // names no AVD
+    await rejects(acquire({ avd: "Pixel" }), "ADB_QUERY_FAILED");
+    host.processes = []; // its process is gone from ps: nothing says what it was
+    await rejects(acquire({ avd: "Pixel" }), "ADB_QUERY_FAILED");
+  });
 });

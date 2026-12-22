@@ -1022,7 +1022,7 @@ export class LeaseEngine {
     return this.section(async (s, avds) => {
       const listed = (await s.see.adb()).find((entry) => entry.serial === request.serial);
       if (!listed) fail("EMULATOR_NOT_RUNNING", `${request.serial} is not running`, { serial: request.serial });
-      if (listed.path === null) fail("EMULATOR_UNKNOWN_AVD", `${request.serial} runs ${listed.name}, an AVD this host does not define`, { serial: request.serial, name: listed.name });
+      if (listed.path === null) this.refuseUnknownAvd(listed);
       const path = listed.path;
       await this.reconcile(s, path);
       this.conflictCheck(s, path);
@@ -1162,12 +1162,16 @@ export class LeaseEngine {
       }
       const listed = (await s.see.adb()).find((entry) => entry.serial === from.serial);
       if (!listed) fail("LEASE_TARGET_CHANGED", `${from.serial} is not listed`);
-      if (listed.path === null) fail("EMULATOR_UNKNOWN_AVD", `${from.serial} runs ${listed.name}, an AVD this host does not define`, { serial: from.serial, name: listed.name });
+      if (listed.path === null) this.refuseUnknownAvd(listed);
       await this.reconcile(s, listed.path);
       if (s.of(listed.path).records.length || s.of(listed.path).corrupt.length || this.claimedElsewhere(s, from.serial, listed.name)) fail("LEASE_TARGET_CHANGED", `${listed.name} or ${from.serial} has a record`);
       void avds;
       return { avd: listed.name, path: listed.path, serial: from.serial, session: await s.readSession(from.serial, listed.path), authority: { unleased: true } };
     }, { exempt: true });
+  }
+
+  private refuseUnknownAvd({ serial, name }: { serial: string; name: string }): never {
+    return fail("EMULATOR_UNKNOWN_AVD", name ? `${serial} runs ${name}, an AVD this host does not define` : `${serial} is not an emulator that runs an AVD`, { serial, name: name || null });
   }
 
   /** Does any record, of any directory or an orphan, carry this serial or the AVD's name? */

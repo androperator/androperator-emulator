@@ -51,6 +51,8 @@ export class FakeLeaseHost implements LeaseHost {
   avdList: AvdInfo[] = [];
   emulators: FakeEmulator[] = [];
   processes: FakeProcess[] = [];
+  /** Programs that register with ADB as `emulator-<port>` but serve no emulator console. */
+  simulators: Array<{ serial: string; process: FakeProcess }> = [];
   boundPorts = new Set<number>();
   launches: Array<{ request: LaunchRequest; pid: number }> = [];
   kills: string[] = [];
@@ -223,7 +225,8 @@ export class FakeLeaseHost implements LeaseHost {
 
   async adbDevices(): Promise<AdbDevice[]> {
     if (this.adbFails) throw new Error("adb server unavailable");
-    return this.emulators.filter((e) => e.listed).map((e) => ({ serial: e.serial, state: e.offline ? "offline" : "device" }));
+    return [...this.emulators.filter((e) => e.listed).map((e) => ({ serial: e.serial, state: e.offline ? "offline" : "device" })),
+      ...this.simulators.map(({ serial }) => ({ serial, state: "device" }))];
   }
 
   async avdName(serial: string): Promise<string> {
@@ -257,7 +260,9 @@ export class FakeLeaseHost implements LeaseHost {
 
   async listeners(port: number): Promise<number[]> {
     if (this.lsofFails) throw new Error("lsof timed out");
-    return this.emulators.filter((e) => e.serial === `emulator-${port}`).map((e) => e.process.pid);
+    // An emulator serves its console on an even port and ADB on the next one.
+    return [...this.emulators.filter((e) => e.serial === `emulator-${port}` || e.serial === `emulator-${port - 1}`),
+      ...this.simulators.filter((s) => s.serial === `emulator-${port - 1}`)].map((e) => e.process.pid);
   }
 
   async procinfo(pids: number[]): Promise<Map<number, ProcInfo | "uninspectable" | null>> {
