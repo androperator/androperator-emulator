@@ -47,3 +47,23 @@ test("host tools are killed at their time limit", async () => {
   await assert.rejects(runHostCommand("/bin/sleep", ["30"], { timeoutMs: 200 }));
   assert.ok(Date.now() - started < 2_000);
 });
+
+test("an AVD whose name starts like a console status line is read whole", async () => {
+  for (const name of ["OKTest", "KOala"]) {
+    const server = createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.write("Android Console: type 'help'\r\nOK\r\n");
+      socket.on("data", (data) => {
+        for (const line of data.toString("utf8").split("\r\n").filter(Boolean)) {
+          socket.write(line === "avd name" ? `${name}\r\nOK\r\n` : "OK\r\n");
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      assert.equal(await consoleAvdName((server.address() as { port: number }).port, 2_000), name);
+    } finally {
+      server.close();
+    }
+  }
+});

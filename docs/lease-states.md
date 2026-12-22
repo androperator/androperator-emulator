@@ -31,7 +31,7 @@ keeps today's unleased behavior, and `lease` commands fail with
 | Boot ID | `/proc/sys/kernel/random/boot_id` read from the guest. It changes on every guest boot but is restored by a snapshot load. |
 | Session | `{serial, bootId, process}`: a boot ID together with the identity of the emulator process serving the serial. A device is in a recorded session only when the serial lists the directory, the boot ID read from it matches, **and** its emulator process matches the recorded identity. The process identity rules out a snapshot restore of the same boot ID in another process. |
 | Marker | `/data/local/tmp/androperator-lease` on the guest, holding the lease ID. Written with read-back, removed with an on-device compare-and-delete. |
-| Cannot tell | ADB or `ps`/`lsof` failed or reached its time limit, or a device or process could not be identified. Unless a rule says otherwise, an operation that cannot tell fails `ADB_QUERY_FAILED` and changes nothing. |
+| Cannot tell | ADB or `ps`/`lsof` failed or reached its time limit, a device or process could not be identified, or AVD files exist but could not be read. Unless a rule says otherwise, an operation that cannot tell fails `ADB_QUERY_FAILED` and changes nothing. |
 | Endpoint | The ADB server a record's device actions go through, normalized (see [lease-protocol.md](lease-protocol.md#adb-endpoint)). |
 | Held command | A command run under `lease-helper hold`, so the fleet lock stays held until it and its descendants exit, even if Node dies. Every held command has a time limit the helper enforces (see [lease-protocol.md](lease-protocol.md#held-commands)): at the limit it terminates the command's process group, so a hung command does not keep the lock (see [Documented limits](#documented-limits) for the exceptions). Device commands are held commands run through the package's held device client, which also exits on its own at a shorter per-command limit; a timed-out device command is "cannot tell". |
 | Continuation section | A lock section that completes an operation already under way: registration bookkeeping, finalize, boot timeout. |
@@ -446,7 +446,8 @@ A failed barrier keeps the record (as `stopping` when S or F marked it) and fail
 port rule (excluding this record); a pinned lease fails `LEASE_PORT_BUSY`
 (stopped, lease kept) rather than move; otherwise allocate. Reset to `booting` with
 a new launch generation (`session`, `stoppingSince`, `note`, `replaces` cleared), launch, wait
-and finalize. A failed relaunch marks the lease `failed` and keeps it.
+and finalize. A failed relaunch marks the lease `failed` and keeps it. Caller options are
+checked and the launch (binaries and their hashes) is prepared before anything is stopped.
 
 ### `lease release --lease ID [--stop]`
 
@@ -495,7 +496,9 @@ Preconditions, per record: a `lease` record with no stale reason is skipped
 (`LEASE_HELD`); an `ordinary/booting` record before its `deadline` (boot timeout plus
 60 s) is skipped (`LEASE_RESERVED`); an `sdk/writing` record whose writer is not gone
 by R4's condition is skipped (`LEASE_NOT_GONE`); a corrupt record is skipped
-(`LEASE_CORRUPT_RECORD` with its file path; the operator inspects and deletes it).
+(`LEASE_CORRUPT_RECORD` with its file path; the operator inspects and deletes it); any
+other record made through another ADB endpoint is skipped (`LEASE_ENDPOINT_MISMATCH`),
+because this server's device list says nothing about its emulator.
 Skipped records are left untouched and the other records are still processed. No
 records before reconcile: `LEASE_NOT_FOUND`. Records reconcile removed are reported
 with `action: "removed"`; if none remain, recover succeeds.

@@ -195,6 +195,7 @@ export class LeaseEngine {
 
   async acquire(request: AcquireRequest): Promise<AcquireResult> {
     if ((request.takeRunning || request.reclaim) && request.avd === undefined) fail("INVALID_ARGUMENT", "--take-running and --reclaim require --avd");
+    validateCallerOptions(request.options ?? []);
     const deadline = this.host.now() + (request.waitSeconds ?? 0) * 1000;
     for (;;) {
       const outcome = await this.section(async (s, avds) => {
@@ -580,6 +581,7 @@ export class LeaseEngine {
   // --- restart --------------------------------------------------------------
 
   async restart(request: { lease: string; window?: boolean; audio?: boolean; bootTimeoutSeconds?: number; options?: string[] }) {
+    const options = managedOptions(LEASE_START_OPTIONS, { window: !!request.window, audio: !!request.audio }, request.options ?? []);
     const claim = await this.section(async (s) => {
       let stored: StoredRecord = this.leaseOf(s, request.lease);
       const record = stored.record as LeaseRecord;
@@ -589,6 +591,8 @@ export class LeaseEngine {
       this.conflictCheck(s, record.path);
       stored = s.require(record.id);
       const notGone = () => fail("LEASE_NOT_GONE", `${record.avd} is not confirmed gone; the lease is kept`, { lease: record.id, recover: true });
+      // Before anything is stopped: a launch that cannot be prepared must cost nothing.
+      const launch = await this.intentLaunch(record.avd, "lease", options);
       if (record.state === "stopping") {
         if (!(await s.finishStopping(stored))) notGone();
       } else {
@@ -615,8 +619,6 @@ export class LeaseEngine {
         if (current.pinned) fail("LEASE_PORT_BUSY", `Pinned port ${port} is not free; the lease is kept`, { lease: record.id, port });
         port = await s.allocatePort(null, exclude);
       }
-      const options = managedOptions(LEASE_START_OPTIONS, { window: !!request.window, audio: !!request.audio }, request.options ?? []);
-      const launch = await this.intentLaunch(current.avd, "lease", options);
       const { stoppingSince: _st, expected: _ex, ...rest } = current as LeaseRecord & { stoppingSince?: string; expected?: Session | null };
       void _st; void _ex;
       s.write({ ...rest, state: "booting", serial: `emulator-${port}`, port, session: null, expected: null, note: null, replaces: null, launch } as LeaseFileRecord);
@@ -664,6 +666,7 @@ export class LeaseEngine {
         const record = original.record;
         if (record.kind === "lease" && s.staleReason(record) === null) { entry.action = "skipped"; entry.code = "LEASE_HELD"; continue; }
         if (record.kind === "ordinary" && record.state === "booting" && Date.parse(record.deadline) > this.host.now()) { entry.action = "skipped"; entry.code = "LEASE_RESERVED"; continue; }
+        if (record.kind !== "sdk" && record.endpoint !== this.host.endpoint.key) { entry.action = "skipped"; entry.code = "LEASE_ENDPOINT_MISMATCH"; continue; }
         if (record.kind === "sdk") {
           if (!(await s.sdkWriterGone(record))) { entry.action = "skipped"; entry.code = "LEASE_NOT_GONE"; continue; }
           entry.inconsistent = `${record.operation} of ${record.name} left inconsistent AVD files`;
@@ -771,6 +774,7 @@ export class LeaseEngine {
       entries.push(entry);
       if (record.kind === "lease" && s.staleReason(record) === null) { entry.action = "skipped"; entry.code = "LEASE_HELD"; continue; }
       if (record.kind === "ordinary" && record.state === "booting" && Date.parse(record.deadline) > this.host.now()) { entry.action = "skipped"; entry.code = "LEASE_RESERVED"; continue; }
+      if (record.kind !== "sdk" && record.endpoint !== this.host.endpoint.key) { entry.action = "skipped"; entry.code = "LEASE_ENDPOINT_MISMATCH"; continue; }
       if (record.kind === "sdk") {
         if (!(await s.sdkWriterGone(record))) { entry.action = "skipped"; entry.code = "LEASE_NOT_GONE"; continue; }
         entry.inconsistent = `${record.operation} of ${record.name} left inconsistent AVD files`;
@@ -847,7 +851,8 @@ export class LeaseEngine {
       const known = new Set(avds.map((a) => a.path));
       // An orphan's path is no current AVD's directory and its filed name resolves to no AVD.
       const names = new Set(avds.map((a) => nameKey(a.name)));
-      const orphans = s.fleet.records.filter((r) => !known.has(r.record.path) && !names.has(nameKey(r.name))).map((r) => ({ holder: holderOf(r), recordFiles: [r.file] }));
+      const orphans = s.fleet.records.filter((r) => !known.has(r.record.path) && !names.has(nameKey(r.name))).map((r) => ({ holder: holderOf(r) as ReturnType<typeof holderOf> | null, recordFiles: [r.file] }));
+      for (const c of s.fleet.corrupt) if (!names.has(nameKey(c.name))) orphans.push({ holder: null, recordFiles: [c.file] });
       return { root: this.deps.store.root, endpoint: this.host.endpoint.key, maintenance: this.deps.store.maintenance(), avds: rows, orphans };
     }, { exempt: true });
   }
@@ -1053,7 +1058,8 @@ export class LeaseEngine {
       if (!avd) {
         // No AVD has this name: records filed under it (or naming it) are orphans, which
         // only recover's barrier may clear, and a corrupt one is for the operator.
-        if (s.fleet.corrupt.some((c) => sameName(c.name, name))) fail("LEASE_CORRUPT_RECORD", `A corrupt record is filed under ${name}`, { name });
+        const corrupt = s.fleet.corrupt.find((c) => sameName(c.name, name));
+        if (corrupt) fail("LEASE_CORRUPT_RECORD", `A corrupt record is filed under ${name}: ${corrupt.reason}`, { file: corrupt.file });
         const orphan = s.fleet.records.find((r) => sameName(r.name, name) || sameName(r.record.avd, name));
         if (orphan?.record.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { lease: orphan.record.id });
         if (orphan) fail("LEASE_RESERVED", `${name} has a record; run lease recover`, { record: orphan.record.id, recover: true });

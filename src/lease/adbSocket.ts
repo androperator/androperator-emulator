@@ -155,7 +155,8 @@ function consoleToken(): string {
   return readFileSync(join(userInfo().homedir, ".emulator_console_auth_token"), "utf8").trim();
 }
 
-const consoleDone = (line: string) => line.startsWith("OK") || line.startsWith("KO");
+/** `OK`, `KO`, or either with `: message`; an AVD name may start with the same letters. */
+const consoleDone = (line: string) => /^(OK|KO)(:.*)?$/.test(line.trim());
 
 async function consoleSession<T>(consolePort: number, timeoutMs: number, body: (send: (command: string) => Promise<string[]>, reader: Reader) => Promise<T>): Promise<T> {
   const { socket, reader } = await open(consolePort, timeoutMs);

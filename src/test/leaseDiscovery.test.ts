@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { realpathSync, unlinkSync } from "node:fs";
@@ -26,6 +26,42 @@ test("reads the ini pointer, API, form and Play Store, and resolves aliases to o
   assert.deepEqual({ api: pixel.api, form: pixel.form, playStore: pixel.playStore }, { api: 35, form: "phone", playStore: true });
   assert.equal(avds.find((a) => a.name === "Alias")!.path, pixel.path);
   assert.equal(avds.find((a) => a.name === "Watch")!.form, "wear");
+});
+
+test("one directory spelled in two letter cases is one path", { skip: process.platform !== "darwin" }, () => {
+  writeAvd("Pixel", "x=1\n");
+  writeFileSync(join(home, "Alias.ini"), `path=${join(home.toUpperCase(), "pixel.AVD")}\n`);
+  const avds = discoverAvds(home);
+  assert.deepEqual(avds.map((avd) => avd.name), ["Alias", "Pixel"]);
+  assert.equal(avds[0].path, avds[1].path);
+  assert.equal(avds[1].path, join(leaseAvdHome({ ANDROID_AVD_HOME: home.toUpperCase() }), "Pixel.avd"));
+});
+
+test("an AVD home or AVD that cannot be read is an error, never an empty fleet", { skip: process.getuid?.() === 0 }, () => {
+  assert.deepEqual(discoverAvds(join(home, "missing")), []);
+  writeAvd("Pixel", "x=1\n");
+  const unreadable = { code: "ADB_QUERY_FAILED" };
+  for (const path of [home, join(home, "Pixel.ini"), join(home, "Pixel.avd"), join(home, "Pixel.avd", "config.ini")]) {
+    chmodSync(path, 0o000);
+    try {
+      assert.throws(() => discoverAvds(home), unreadable, path);
+    } finally {
+      chmodSync(path, 0o755);
+    }
+  }
+  assert.equal(discoverAvds(home).length, 1);
+});
+
+test("a moved AVD home is consistent through path.rel, as discovery reads it", () => {
+  const moved = join(home, "avd");
+  mkdirSync(join(moved, "Pixel.avd"), { recursive: true });
+  writeFileSync(join(moved, "Pixel.avd", "config.ini"), "x=1\n");
+  writeFileSync(join(moved, "Pixel.ini"), "path=/old/home/avd/Pixel.avd\npath.rel=avd/Pixel.avd\n");
+  const [avd] = discoverAvds(moved);
+  assert.equal(avd.name, "Pixel");
+  for (const operation of ["delete", "replace"] as const) {
+    assert.equal(sdkFilesConsistent({ operation, name: "Pixel", path: avd.path }, moved), true, operation);
+  }
 });
 
 test("an AVD without a config is skipped", () => {

@@ -76,7 +76,8 @@ Data: `{root, endpoint, maintenance, avds: [...], orphans: [...]}`. Each AVD ent
 | `recordFiles` | string[]: every record file of the directory (more than one in a conflict) |
 
 `orphans` lists records whose `path` is no current AVD's directory and whose filed
-name resolves to no AVD, with the same `holder` and `recordFiles` fields.
+name resolves to no AVD, with the same `holder` and `recordFiles` fields, and corrupt
+record files whose filed name resolves to no AVD, with a null `holder`.
 
 ### `lease acquire`
 
@@ -149,7 +150,8 @@ is today's boot; `quick` is new).
 ## Error codes
 
 Existing codes are unchanged. When the host cannot tell (ADB, `ps` or `lsof` failed,
-or a device could not be identified), operations fail with the existing
+a device could not be identified, or the AVD home or an AVD in it exists but could
+not be read), operations fail with the existing
 `ADB_QUERY_FAILED`. New codes:
 
 | Code | Meaning |

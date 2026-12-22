@@ -3,6 +3,7 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
+import { fail } from "./errors.js";
 import type { AvdInfo } from "./host.js";
 
 /** The AVD home, with symlinks resolved so it compares equal to discovered directories
@@ -12,12 +13,19 @@ export function leaseAvdHome(env: NodeJS.ProcessEnv = process.env): string {
   const home = env.ANDROID_AVD_HOME?.trim() ? env.ANDROID_AVD_HOME.trim()
     : env.ANDROID_USER_HOME?.trim() ? join(env.ANDROID_USER_HOME.trim(), "avd")
     : join(userInfo().homedir, ".android", "avd");
-  try { return realpathSync(home); } catch { return home; }
+  try { return realpathSync.native(home); } catch { return home; }
+}
+
+/** `value` if nothing is there; any other error is "cannot tell", never "no such AVD". */
+function absent<T>(error: unknown, path: string, value: T): T {
+  const { code, message } = error as NodeJS.ErrnoException;
+  if (["ENOENT", "ENOTDIR", "EISDIR", "ELOOP"].includes(code ?? "")) return value;
+  return fail("ADB_QUERY_FAILED", `Could not read ${path}: ${message}`, { path });
 }
 
 function readIni(path: string): Record<string, string> {
   let text: string;
-  try { text = readFileSync(path, "utf8"); } catch { return {}; }
+  try { text = readFileSync(path, "utf8"); } catch (error) { return absent(error, path, {}); }
   const map: Record<string, string> = {};
   for (const raw of text.split("\n")) {
     const line = raw.trim();
@@ -39,24 +47,31 @@ export function formFor(device: string | undefined, sysdir: string): AvdInfo["fo
   return "phone";
 }
 
-const isDir = (path: string) => { try { return statSync(path).isDirectory(); } catch { return false; } };
+const isDir = (path: string) => { try { return statSync(path).isDirectory(); } catch (error) { return absent(error, path, false); } };
+
+/** The content directory an AVD's `.ini` names: `path`, else `path.rel`, else the default one. */
+function contentDir(home: string, name: string, pointer: Record<string, string>): string {
+  const dir = pointer.path ? pointer.path : join(home, `${name}.avd`);
+  return !isDir(dir) && pointer["path.rel"] ? join(dirname(home), pointer["path.rel"]) : dir;
+}
 
 export function discoverAvds(home: string = leaseAvdHome()): AvdInfo[] {
   let entries: string[];
-  try { entries = readdirSync(home); } catch { return []; }
+  try { entries = readdirSync(home); } catch (error) { return absent(error, home, []); }
   const avds: AvdInfo[] = [];
   for (const entry of entries.filter((e) => e.endsWith(".ini")).sort()) {
     const name = entry.slice(0, -4);
     const pointer = readIni(join(home, entry));
-    let dir = pointer.path ? pointer.path : join(home, `${name}.avd`);
-    if (!isDir(dir) && pointer["path.rel"]) dir = join(dirname(home), pointer["path.rel"]);
+    const dir = contentDir(home, name, pointer);
     const config = readIni(join(dir, "config.ini"));
     if (Object.keys(config).length === 0) continue;
     const sysdir = config["image.sysdir.1"] ?? "";
     const api = /android-(\d+)/.exec(sysdir) ?? /android-(\d+)/.exec(pointer.target ?? "");
     const tags = `${config["tag.ids"] ?? ""},${config["tag.id"] ?? ""}`;
     let path: string;
-    try { path = realpathSync(dir); } catch { continue; }
+    // The on-disk letter case too: APFS ignores case, and paths are compared as strings
+    // with each other and with the kernel's.
+    try { path = realpathSync.native(dir); } catch (error) { absent(error, dir, null); continue; }
     avds.push({
       name,
       path,
@@ -77,7 +92,7 @@ export function sdkFilesConsistent(record: { operation: "create" | "replace" | "
   const ini = join(home, `${record.name}.ini`);
   const pointer = readIni(ini);
   const iniPresent = Object.keys(pointer).length > 0 || isFile(ini);
-  const dir = pointer.path ? pointer.path : join(home, `${record.name}.avd`);
+  const dir = contentDir(home, record.name, pointer);
   // Without the .ini nothing points at the directory: the record says which one it was.
   const dirPresent = isDir(dir) || (!iniPresent && isDir(record.path));
   if (record.operation === "delete") return iniPresent === dirPresent;
@@ -85,4 +100,4 @@ export function sdkFilesConsistent(record: { operation: "create" | "replace" | "
   return iniPresent && dirPresent && Object.keys(pointer).length > 0 && Object.keys(readIni(join(dir, "config.ini"))).length > 0;
 }
 
-const isFile = (path: string) => { try { return statSync(path).isFile(); } catch { return false; } };
+const isFile = (path: string) => { try { return statSync(path).isFile(); } catch (error) { return absent(error, path, false); } };

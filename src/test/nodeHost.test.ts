@@ -2,7 +2,7 @@
 // lease root and harmless programs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -119,6 +119,21 @@ test("a shell command cut off after dispatch has no exit status; one the guest a
     assert.equal((await shell()).exitCode, 20);
   } finally {
     server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("binary paths have their on-disk letter case, as the kernel reports them", { skip: process.platform !== "darwin" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "lease-host-"));
+  try {
+    const qemuDir = join(root, "Sdk", "emulator", "qemu", "darwin-aarch64");
+    mkdirSync(qemuDir, { recursive: true });
+    writeFileSync(join(root, "Sdk", "emulator", "emulator"), "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(join(qemuDir, "qemu-system-aarch64"), "");
+    const host = new NodeHost({ helper, store: new LeaseStore(join(root, "root")), endpoint: { key: "tcp:127.0.0.1:5037", port: 5037 }, emulatorPath: join(root, "sdk", "Emulator", "emulator"), avds: async () => [] });
+    const real = realpathSync.native(root);
+    assert.deepEqual(host.binaries([]), { launcher: join(real, "Sdk", "emulator", "emulator"), qemu: join(real, "Sdk", "emulator", "qemu", "darwin-aarch64", "qemu-system-aarch64") });
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

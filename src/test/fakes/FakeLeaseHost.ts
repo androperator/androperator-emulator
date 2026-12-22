@@ -85,7 +85,8 @@ export class FakeLeaseHost implements LeaseHost {
   existingPaths = new Set<string>();
   private pid = 1000;
   private hex = 0;
-  private locked = false;
+  /** Whether a lock section is running. */
+  locked = false;
   private timers: Array<{ at: number; run: () => void }> = [];
 
   now(): number { return this.clock; }
