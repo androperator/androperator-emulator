@@ -43,7 +43,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
       if (has("phone")) {
         return stale
           ? `This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise ask the user. Run \`${cli} lease acquire --phone ${phone} --reclaim --purpose P\` only after the holder or the user confirms that work has stopped.`
-          : `This phone is leased. If the lease is your own (\`${cli} lease status\` shows its worktree and purpose), use its ID: \`${cli} dhu-start ${phone} --lease ID\`. If it is not, do not use its ID: run \`${cli} lease acquire --phone ${phone} --wait 15m --purpose P\` once, and if that fails too, ask the user. Expiry alone does not free it.`;
+          : `This phone is leased. If the lease is your own (\`${cli} lease status\` shows its worktree and purpose), use its ID: \`${cli} lease check --lease ID\` returns the phone's current serial for \`${cli} dhu-start SERIAL --lease ID\`. If it is not, do not use its ID: run \`${cli} lease acquire --phone ${phone} --wait 15m --purpose P\` once, and if that fails too, ask the user. Expiry alone does not free it.`;
       }
       return stale
         ? `This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise use another AVD. Only after the holder or the user confirms that work has stopped, run ${acquire(`--avd ${name} --reclaim `)}, or ${recover} if that AVD was deleted.`

@@ -387,6 +387,15 @@ describe("the Desktop Head Unit", () => {
     assert.doesNotMatch(hint, /^Another task holds/);
   });
 
+  test("never offers the hardware serial of a phone on Wi-Fi as the serial dhu-start needs", async () => {
+    host.addPhone(S22, { serial: "10.0.0.5:5555" });
+    const { lease } = await acquire();
+    const hint = pkg.errorHint({ code: "LEASE_HELD", ...(await rejects(headUnit("10.0.0.5:5555"), "LEASE_HELD")) })!;
+    assert.doesNotMatch(hint, new RegExp(`dhu-start ${S22}`));
+    assert.match(hint, /lease check --lease ID.*current serial.*dhu-start SERIAL --lease ID/s);
+    assert.equal((await pkg.checkLease(config, { lease })).serial, "10.0.0.5:5555");
+  });
+
   test("runs unleased where leases are unsupported, and refuses a lease ID there", async () => {
     useUnleasedBackend();
     assert.equal(await headUnit(S22), true);
