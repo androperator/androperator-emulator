@@ -10,7 +10,7 @@ import { parsePhoneRecord, parseRecord, PHONE_SERIAL, type CorruptRecord, type L
 
 export function defaultLeaseRoot(): string {
   // getpwuid, never $HOME: every tool on the account must agree on one root.
-  return join(userInfo().homedir, ".androperator", "emulators");
+  return join(userInfo().homedir, ".androperator", "devices");
 }
 
 /** Whether `path` lies on a local filesystem, from `/sbin/mount` output: the longest

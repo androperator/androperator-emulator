@@ -11,8 +11,10 @@ with the automated `0.1.1` release; the bootstrap instructions below remain for 
 
 1. Merge the package and workflow setup into `main` and confirm GitHub tests pass.
 2. From the clean release checkout, run `npm ci`, `npm run build`, and `npm test`.
-3. Run `npm run release:pack -- /tmp/emulator-release.tgz`. This builds and checks
-   archive contents, installs it in a temporary consumer, and checks the CLI and library.
+3. On an Apple silicon Mac, run
+   `RELEASE_TAG=v<version> npm run release:pack -- --with-helper /tmp/emulator-release.tgz`.
+   This builds and checks archive contents, installs it in a temporary consumer, and checks
+   the CLI, the library and the lease helper.
 4. Log in with `npm login` using an account with publishing rights in the
    `androperator` npm organization. Complete the account's 2FA requirements.
 5. Publish the validated archive with
@@ -30,8 +32,8 @@ for that same version; start automated tag releases with the next version.
 ## Subsequent releases
 
 1. Update the version using `npm version patch --no-git-tag-version` (or `minor` / `major`).
-2. Document the release changes, run the build, tests and `npm run release:pack`,
-   and merge the release changes into `main` through a pull request.
+2. Document the release changes, run the build, tests and, on an Apple silicon Mac,
+   `RELEASE_TAG=v<version> npm run release:pack -- --with-helper`, and merge the release changes into `main` through a pull request.
 3. Tag the merged release commit `vX.Y.Z` and push that tag to origin.
 4. Check the Publish npm Package workflow and verify the version on npm.
 
@@ -39,10 +41,9 @@ The workflow checks that the stable release tag matches `package.json`, builds,
 tests, validates the installed archive and publishes that exact archive using OIDC.
 To retry a failed publication, manually run `publish-npm.yml` with the existing tag.
 Published versions cannot be overwritten; retries are for versions not yet published.
-Published archives do not include the lease helper yet. Before the first release that
-uses leases, the publish workflow must pack with `--with-helper` on macOS arm64 and
-publish that archive. Until it does, a release pack (`RELEASE_TAG` set) without the
-helper fails.
+The workflow runs on macOS arm64 because the archive includes the native lease helper,
+which it builds, signs and checks. A release pack (`RELEASE_TAG` set) without the helper
+fails: every lifecycle command would refuse on Apple silicon Macs.
 
 The main Androperator CLI includes the emulator library. The standalone
 `androperator-emulator` command is an optional installation.

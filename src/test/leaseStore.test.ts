@@ -10,8 +10,8 @@ const mounts = [
 ].join("\n");
 
 test("a lease root is local only when its innermost mount carries the local flag", () => {
-  assert.equal(mountIsLocal(mounts, "/System/Volumes/Data/Users/me/.androperator/emulators"), true);
-  assert.equal(mountIsLocal(mounts, "/Users/net/me/.androperator/emulators"), false);
+  assert.equal(mountIsLocal(mounts, "/System/Volumes/Data/Users/me/.androperator/devices"), true);
+  assert.equal(mountIsLocal(mounts, "/Users/net/me/.androperator/devices"), false);
   assert.equal(mountIsLocal(mounts, "/Volumes/share/emulators"), false);
   assert.equal(mountIsLocal(mounts, "/Volumes/sharex/emulators"), true);
   assert.equal(mountIsLocal("", "/anything"), false);

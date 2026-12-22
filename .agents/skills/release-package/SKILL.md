@@ -16,8 +16,8 @@ request to complete a release authorizes its PR merge and release tag push.
 - Version: root `package.json`, root lockfile version and `packages[""].version`.
   The CLI reads the installed manifest; no separate source constant needs a bump.
 - Stable tag: `vX.Y.Z`, matching the manifest exactly.
-- Publisher: `.github/workflows/publish-npm.yml`, GitHub-hosted Ubuntu and npm
-  OIDC. No `NPM_TOKEN` or local npm login is needed for normal releases. npm
+- Publisher: `.github/workflows/publish-npm.yml`, GitHub-hosted macOS arm64 (it
+  packs the native lease helper) and npm OIDC. No `NPM_TOKEN` or local npm login is needed for normal releases. npm
   trusts this exact repository and workflow, allows direct `npm publish`, and
   has no environment name configured.
 - Main requires `test (ubuntu-latest)` and `test (macos-latest)`; squash merges only.

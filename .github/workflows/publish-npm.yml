@@ -20,7 +20,8 @@ concurrency:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    # The lease helper is native: building and checking it needs an arm64 macOS runner.
+    runs-on: macos-latest
     env:
       RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
     steps:
@@ -47,8 +48,12 @@ jobs:
           JS
       - run: npm ci
       - run: npm run build
+      - name: Build the lease helper
+        run: |
+          [ "$(uname -m)" = arm64 ] || { echo 'The lease helper needs an arm64 macOS runner' >&2; exit 1; }
+          npm run build:helper
       - run: npm test
       - name: Pack and verify installation
-        run: npm run release:pack -- "$RUNNER_TEMP/emulator-release.tgz"
+        run: npm run release:pack -- --with-helper "$RUNNER_TEMP/emulator-release.tgz"
       - name: Publish validated archive using OIDC
         run: npm publish "$RUNNER_TEMP/emulator-release.tgz" --ignore-scripts --access public --tag latest
