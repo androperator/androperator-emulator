@@ -4,7 +4,7 @@ import { nameKey } from "./names.js";
 import { fail, isFailure } from "./errors.js";
 import type { LeaseHost, LockSection } from "./host.js";
 import { Observation } from "./observe.js";
-import { portOfSerial, withState, type Launch, type LeaseFileRecord, type ProcessIdentity, type Session } from "./records.js";
+import { portOfSerial, sameIdentity, withState, type Launch, type LeaseFileRecord, type ProcessIdentity, type Session } from "./records.js";
 import type { LeaseStore, StoredRecord, Fleet } from "./store.js";
 import type { ContainmentAllowlist } from "./containment.js";
 
@@ -16,6 +16,12 @@ export const BARRIER_MS = 30_000;
 export const STUCK_STOPPING_MS = 5 * 60_000;
 
 export const iso = (ms: number) => new Date(ms).toISOString();
+
+/** Before a stop: a device that cannot be read right now gets no `kill`; the barrier decides. */
+export function noKill(error: unknown): false {
+  if (!isFailure(error, "ADB_QUERY_FAILED")) throw error;
+  return false;
+}
 
 export class Section {
   fleet: Fleet;
@@ -120,6 +126,11 @@ export class Section {
       if (launch!.registered) fail("ADB_QUERY_FAILED", `The emulator for ${record.avd} is registered but not listed right now; retry`, { serial: record.serial });
       return "own-unregistered";
     }
+    // The same for an emulator no launch of ours started (adopted, or handed off): its
+    // recorded process still runs, so it is not a stranger's, only out of ADB's sight.
+    if (record.session && !(await this.see.listedFor(record.path)).some((entry) => entry.serial === record.serial) && await this.see.matches(record.session.process)) {
+      fail("ADB_QUERY_FAILED", `The emulator for ${record.avd} still runs but is not listed right now; retry`, { serial: record.serial });
+    }
     return (await this.see.isRunning(record.path, records)) ? "foreign" : "absent";
   }
 
@@ -221,32 +232,21 @@ export class Section {
     const launch = "launch" in record ? (record.launch as Launch | null) : null;
     let kill = false;
     if (launch) {
-      try {
-        const state = await this.deviceState(record);
-        kill = state === "ours" || state === "own-registered";
-      } catch (error) {
-        // Registered but not listed right now: no kill; the barrier decides.
-        if (!isFailure(error, "ADB_QUERY_FAILED")) throw error;
-        kill = false;
-      }
+      const state = await this.deviceState(record).catch(noKill);
+      kill = state === "ours" || state === "own-registered";
     } else {
-      kill = await this.processMatches(record);
+      kill = await this.processMatches(record).catch(noKill);
     }
     if (kill) await this.kill(record.serial);
     return this.gone(record, boundMs);
   }
 
-  /** A record without a launch whose serial's emulator process is its session's process. No guest read. */
+  /** A record without a launch whose serial's emulator process is its session's process. No guest read; "cannot tell" throws. */
   async processMatches(record: Placed): Promise<boolean> {
     if (!record.session) return false;
     if (!(await this.see.listedFor(record.path)).some((entry) => entry.serial === record.serial)) return false;
-    try {
-      const process = await this.see.emulatorProcess(record.serial, record.path, this.records);
-      return process.identity.pid === record.session.process.pid && process.identity.startSec === record.session.process.startSec
-        && process.identity.startUsec === record.session.process.startUsec;
-    } catch {
-      return false;
-    }
+    const process = await this.see.emulatorProcess(record.serial, record.path, this.records);
+    return sameIdentity(process.identity, record.session.process);
   }
 
   // --- reconcile ------------------------------------------------------------

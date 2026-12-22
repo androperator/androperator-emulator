@@ -172,7 +172,10 @@ group and its executable (from `lease-helper procinfo`, as a realpath) is
 A record whose launch is alive and `launch.registered` is true but is not
 registered right now (ADB does not list its serial, for example while the ADB server
 restarts) is "cannot tell": the operation fails `ADB_QUERY_FAILED` and changes
-nothing. Exceptions: for a `stopping` record, F sends no `kill` and goes to the
+nothing. The same holds for a record with a session whose serial ADB does not list
+while the session's emulator process still runs (a handed-off or adopted emulator has
+no launch to go by), and when the process serving a listed serial cannot be
+identified. Exceptions: for a `stopping` record, F sends no `kill` and goes to the
 gone barrier; boot timeout and `lease recover` handle it as their tables say.
 
 So a recorded session that rebooted (a new boot ID in the same process) or was
@@ -586,8 +589,11 @@ start with maintenance off.
 for expiry, endpoint and conflict, and only when the lease's directory is the
 directory of `NAME` (else `LEASE_WRONG_DEVICE`): if its device state is `ours`, it
 returns the lease's serial with `started: false`; if it is `absent`, it is `lease
-restart`; any other state refuses as `lease restart` would, or `LEASE_NOT_READY`
-for `ours`/`own-registered` records that are not `ready`. The restart uses lease
+restart`; any other state refuses as `lease restart` would, or, changing nothing,
+`LEASE_NOT_READY` for `ours`/`own-registered` records that are not `ready` (a `stopping`
+one included) and for a `booting` record whose launch has not registered yet (another
+start of this lease may be waiting for it; if none is, `lease restart` acts on it). The
+decision and the relaunch happen in one lock section. The restart uses lease
 options (`-no-snapshot`, headless). `--mode` is refused with `--lease`
 (`LEASE_OPTION_REFUSED`; a leased wipe is not offered), and `--headless` is accepted
 and changes nothing; `lease restart --window` gives a window.

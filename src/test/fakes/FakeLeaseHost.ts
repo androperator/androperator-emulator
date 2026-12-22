@@ -80,6 +80,12 @@ export class FakeLeaseHost implements LeaseHost {
   /** Times the AVD list was read outside a lock section. */
   avdReadsUnlocked = 0;
   psFails = false;
+  lsofFails = false;
+  hostBootFails = false;
+  /** The guest shell command that writes the lease marker reaches its time limit. */
+  markerWriteHangs = false;
+  /** Runs before each lock section is taken: what another process does while the lock is free. */
+  beforeLock: (() => Promise<void>) | null = null;
   /** After a console kill, the emulator lingers offline with a dead console for this long. */
   killLingerMs = 0;
   existingPaths = new Set<string>();
@@ -109,9 +115,13 @@ export class FakeLeaseHost implements LeaseHost {
   thisHost(): string { return "test-mac"; }
   realPath(path: string): string { return this.links.get(path) ?? path; }
   pathExists(path: string): boolean { return this.existingPaths.has(path); }
-  async hostBoot(): Promise<string> { return this.boot; }
+  async hostBoot(): Promise<string> {
+    if (this.hostBootFails) throw new Error("sysctl timed out");
+    return this.boot;
+  }
 
   async withLock<T>(body: (section: LockSection) => Promise<T>): Promise<T> {
+    if (this.beforeLock) await this.beforeLock();
     if (this.locked) throw new Error("nested lock section");
     this.locked = true;
     try { return await body(this.section()); } finally { this.locked = false; }
@@ -230,6 +240,7 @@ export class FakeLeaseHost implements LeaseHost {
     if (command === "cat /proc/sys/kernel/random/boot_id") return ok(`${emulator.bootId}\n`);
     if (command === "getprop sys.boot_completed") return ok(emulator.booted ? "1\n" : "\n");
     let match = /^echo (\S+) > \S+ && cat \S+$/.exec(command);
+    if (match && this.markerWriteHangs) throw new Error("timed out");
     if (match) { emulator.marker = match[1]; return ok(`${match[1]}\n`); }
     if (command.startsWith("cat /data/local/tmp/androperator-lease")) return ok(emulator.marker ? `${emulator.marker}\n` : "");
     match = /^if \[ "\$\(cat \S+ 2>\/dev\/null\)" = "(\S+)" \]; then rm -f \S+; fi$/.exec(command);
@@ -245,6 +256,7 @@ export class FakeLeaseHost implements LeaseHost {
   }
 
   async listeners(port: number): Promise<number[]> {
+    if (this.lsofFails) throw new Error("lsof timed out");
     return this.emulators.filter((e) => e.serial === `emulator-${port}`).map((e) => e.process.pid);
   }
 

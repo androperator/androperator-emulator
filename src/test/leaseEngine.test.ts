@@ -896,7 +896,7 @@ describe("engine review round 1", () => {
     host.nextLaunch = { bootAfterMs: null };
     host.at(10_000, () => { host.killLingerMs = 120_000; });
     await rejects(engine.restart({ lease: first.lease, bootTimeoutSeconds: 30 }), "LEASE_NOT_GONE");
-    assert.ok(["failed", "stopping"].includes(record("Pixel").state as string));
+    assert.equal(record("Pixel").state, "stopping");
   });
 
   test("a guarded start whose reservation another section removed still succeeds once registered", async () => {
@@ -1301,5 +1301,203 @@ describe("engine review round 1", () => {
     assert.equal(lease.avd, "pixel");
     assert.deepEqual(readdirSync(join(root, "leases")).filter((f) => f.endsWith(".json")), ["Pixel.json"]);
     assert.equal(store.read().records[0].record.id, lease.lease);
+  });
+});
+
+describe("spec audit", () => {
+  /** Runs `other` once, just before the `nth` lock section taken from now on. */
+  const beforeSection = (nth: number, other: () => Promise<unknown>) => {
+    let count = 0;
+    host.beforeLock = async () => {
+      if (++count !== nth) return;
+      host.beforeLock = null;
+      await other();
+    };
+  };
+
+  test("two starts of one lease boot it once and never stop it", async () => {
+    host.addAvd("Pixel");
+    const { lease, serial } = await acquire({ avd: "Pixel" });
+    host.stopEmulator(host.emulator(serial)!);
+    let other: unknown;
+    beforeSection(2, async () => { other = await engine.startOrdinary({ name: "Pixel", lease }).catch((error) => error); });
+    const started = await engine.startOrdinary({ name: "Pixel", lease });
+    assert.equal(started.started, true);
+    // The other start found it booting: it changed nothing.
+    assert.equal((other as { code: string }).code, "LEASE_NOT_READY");
+    assert.deepEqual([host.kills, host.launches.length, record("Pixel").state], [[], 2, "ready"]);
+    assert.equal((await engine.check({ lease })).serial, started.serial);
+  });
+
+  test("stop --serial --lease never stops another serial", async () => {
+    host.addAvd("Pixel");
+    const { lease } = await acquire({ avd: "Pixel" });
+    // The lease moves to another port if anything runs between the serial check and the stop.
+    beforeSection(2, async () => {
+      host.stopEmulator(host.emulator("emulator-5554")!);
+      host.boundPorts.add(5555);
+      await engine.restart({ lease });
+    });
+    assert.deepEqual(await engine.stopOrdinary({ serial: "emulator-5554", lease }), { avdName: "Pixel", serial: "emulator-5554", stopped: true });
+    assert.deepEqual(host.kills, ["emulator-5554"]);
+  });
+
+  test("start --lease leaves a stopping lease whose emulator still runs alone", async () => {
+    host.addAvd("Pixel");
+    const { lease, serial } = await acquire({ avd: "Pixel" });
+    host.emulator(serial)!.survivesKill = true;
+    await rejects(engine.release({ lease, stop: true }), "LEASE_NOT_GONE");
+    host.kills = [];
+    await rejects(engine.startOrdinary({ name: "Pixel", lease }), "LEASE_NOT_READY");
+    assert.deepEqual([host.kills, record("Pixel").state], [[], "stopping"]);
+  });
+
+  test("an ordinary start whose guest stays offline is registered, not killed", async () => {
+    host.addAvd("Pixel");
+    host.at(1, () => { host.emulator("emulator-5554")!.offline = true; });
+    const started = await engine.startOrdinary({ name: "Pixel", bootTimeoutSeconds: 30 });
+    assert.deepEqual([started.started, started.serial, host.kills, records()], [true, "emulator-5554", [], []]);
+  });
+
+  /** A failed lease whose launch is alive, never registered, and whose AVD is gone. */
+  const failedOrphan = async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { registerAfterMs: null, bootAfterMs: null };
+    await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 10 }), "EMULATOR_BOOT_TIMEOUT");
+    host.avdList = [];
+  };
+
+  test("recover leaves an orphan it cannot classify unchanged, reports it, and a retry clears it", async () => {
+    await failedOrphan();
+    const before = record("Pixel");
+    host.procinfoFails = true;
+    const error = await rejects(engine.recover({ avd: "Pixel" }), "ADB_QUERY_FAILED") as any;
+    assert.deepEqual(error.details.records.map((r: any) => [r.action, r.code]), [["kept", "ADB_QUERY_FAILED"]]);
+    assert.deepEqual([record("Pixel"), host.signals], [before, []]);
+    host.procinfoFails = false;
+    assert.equal((await engine.recover({ avd: "Pixel" })).records[0].action, "stopped");
+    assert.equal(records().length, 0);
+  });
+
+  for (const orphan of [false, true]) {
+    test(`recover reports an SDK record whose writer cannot be inspected (${orphan ? "orphan" : "AVD"})`, async () => {
+      host.addAvd("Pixel");
+      host.sdkGroupSurvivors = 1;
+      await engine.sdkMutation("replace", "Pixel", "/sdk/avdmanager", []);
+      const before = record("Pixel");
+      if (orphan) host.avdList = [];
+      host.procinfoFails = true;
+      const error = await rejects(engine.recover({ avd: "Pixel" }), "ADB_QUERY_FAILED") as any;
+      assert.deepEqual(error.details.records.map((r: any) => [r.kind, r.action, r.code]), [["sdk", "kept", "ADB_QUERY_FAILED"]]);
+      assert.deepEqual(record("Pixel"), before);
+    });
+  }
+
+  test("recover's conflict lists corrupt files too", async () => {
+    corruptExpected = true;
+    host.addAvd("Pixel");
+    host.addAvd("Alias", { path: "/avds/Pixel.avd" });
+    await acquire({ avd: "Pixel" });
+    writeFileSync(join(root, "leases", "Alias.json"), "{");
+    const error = await rejects(engine.recover({ avd: "Pixel" }), "LEASE_CONFLICTING_RECORDS") as any;
+    assert.deepEqual(error.details.files.sort(), ["Alias", "Pixel"].map((n) => join(root, "leases", `${n}.json`)));
+  });
+
+  test("a reservation left by a start that died does not block pins", async () => {
+    host.addAvd("Pixel");
+    // The starter dies during its registration wait.
+    beforeSection(2, async () => { throw new Error("starter died"); });
+    const sleep = host.sleep.bind(host);
+    host.sleep = async (ms) => { await sleep(ms); if (host.emulator("emulator-5554")?.listed) throw new Error("starter died"); };
+    await assert.rejects(engine.startOrdinary({ name: "Pixel" }), /starter died/);
+    host.beforeLock = null;
+    host.sleep = sleep;
+    assert.equal(record("Pixel").kind, "ordinary");
+    const target = await engine.pinTarget({ serial: "emulator-5554" });
+    assert.equal(target.avd, "Pixel");
+    assert.equal(records().length, 0);
+  });
+
+  test("a leased settings write makes the checks lease check makes", async () => {
+    corruptExpected = true;
+    host.addAvd("Pixel");
+    host.addAvd("Alias", { path: "/avds/Pixel.avd" });
+    const { lease, serial } = await acquire({ avd: "Pixel" });
+    const target = await engine.pinTarget({ lease });
+    const write = () => engine.writeDeviceSetting(target, { namespace: "global", key: "k", value: "1" });
+    host.endpoint = { key: "tcp:127.0.0.1:5039", port: 5039 };
+    await rejects(write(), "LEASE_ENDPOINT_MISMATCH");
+    host.endpoint = { key: "tcp:127.0.0.1:5037", port: 5037 };
+    writeFileSync(join(root, "leases", "Alias.json"), "{");
+    await rejects(write(), "LEASE_CONFLICTING_RECORDS");
+    assert.deepEqual(host.emulator(serial)!.settings, {});
+    rmSync(join(root, "leases", "Alias.json"));
+    await write();
+    assert.deepEqual(host.emulator(serial)!.settings, { "global/k": "1" });
+  });
+
+  test("a marker write that times out is a failed marker write", async () => {
+    host.addAvd("Pixel");
+    host.markerWriteHangs = true;
+    await rejects(acquire({ avd: "Pixel" }), "LEASE_MARKER_FAILED");
+    assert.equal(record("Pixel").state, "failed");
+  });
+
+  test("an lsof failure over a booting launch cannot tell, and changes nothing", async () => {
+    host.addAvd("Pixel");
+    host.nextLaunch = { bootAfterMs: null };
+    // While the first boot wait is under way and before anything recorded the registration.
+    // The wait swallows errors, so what happened there is asserted afterwards.
+    let seen: unknown;
+    beforeSection(3, async () => {
+      host.advance(3_000);
+      const before = record("Pixel");
+      host.lsofFails = true;
+      const code = (error: { code: string }) => error.code;
+      const codes = [await engine.release({ lease: before.id }).catch(code), await engine.restart({ lease: before.id }).catch(code)];
+      seen = { codes, unchanged: JSON.stringify(record("Pixel")) === JSON.stringify(before), registered: (before.launch as { registered: boolean }).registered };
+      host.lsofFails = false;
+    });
+    await rejects(acquire({ avd: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    assert.deepEqual(seen, { codes: ["ADB_QUERY_FAILED", "ADB_QUERY_FAILED"], unchanged: true, registered: false });
+  });
+
+  test("status fails when it cannot tell whether an idle emulator is still the same one", async () => {
+    host.addAvd("Pixel");
+    const { lease } = await acquire({ avd: "Pixel" });
+    await engine.release({ lease });
+    host.lsofFails = true;
+    await rejects(engine.status(), "ADB_QUERY_FAILED");
+    host.lsofFails = false;
+    assert.equal((await engine.status()).avds[0].state, "idle");
+  });
+
+  test("an unreadable host boot is an ADB query failure and leaves no record", async () => {
+    host.addAvd("Pixel");
+    host.hostBootFails = true;
+    await rejects(acquire({ avd: "Pixel" }), "ADB_QUERY_FAILED");
+    await rejects(engine.startOrdinary({ name: "Pixel" }), "ADB_QUERY_FAILED");
+    await rejects(engine.sdkMutation("replace", "Pixel", "/sdk/avdmanager", []), "ADB_QUERY_FAILED");
+    assert.deepEqual([records(), host.launches], [[], []]);
+  });
+
+  test("a handed-off lease survives ADB losing sight of its emulator", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel" });
+    await engine.release({ lease: first.lease });
+    const { lease, serial } = await acquire({ avd: "Pixel", ttlSeconds: 60 });
+    const before = record("Pixel") as Record<string, any>;
+    assert.equal(before.launch, null);
+    // The ADB server restarts: the emulator runs on, but is not listed for a moment.
+    host.emulator(serial)!.listed = false;
+    await rejects(engine.release({ lease, stop: true }), "ADB_QUERY_FAILED");
+    await rejects(engine.release({ lease }), "ADB_QUERY_FAILED");
+    await rejects(engine.restart({ lease }), "ADB_QUERY_FAILED");
+    await host.sleep(120_000);
+    await rejects(engine.recover({ avd: "Pixel" }), "ADB_QUERY_FAILED");
+    assert.deepEqual([record("Pixel"), host.kills], [before, []]);
+    host.emulator(serial)!.listed = true;
+    assert.equal((await engine.release({ lease, stop: true })).stopped, true);
+    assert.deepEqual(host.kills, [serial]);
   });
 });

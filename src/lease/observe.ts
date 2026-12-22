@@ -214,18 +214,14 @@ export class Observation {
     return (await this.groupMembers(launch.pgid!)).length > 0;
   }
 
-  /** Own launch registered: alive, ADB lists the serial for this directory, its emulator process is in the group. */
+  /** Own launch registered: alive, ADB lists the serial for this directory, its emulator process is in the group. "Cannot tell" throws. */
   async ownLaunchRegistered(record: LeaseFileRecord & { serial: string; launch: Launch | null }, records: LeaseFileRecord[]): Promise<boolean> {
     const launch = record.launch;
     if (!(await this.ownLaunchAlive(launch))) return false;
     if (!(await this.listedFor(record.path)).some((entry) => entry.serial === record.serial)) return false;
-    try {
-      const process = await this.emulatorProcess(record.serial, record.path, records);
-      if (process.pgid !== launch!.pgid) return false;
-      const info = await this.info(process.pid);
-      return info !== null && info !== "uninspectable" && info.path === launch!.qemu.path;
-    } catch {
-      return false;
-    }
+    const process = await this.emulatorProcess(record.serial, record.path, records);
+    if (process.pgid !== launch!.pgid) return false;
+    const info = await this.info(process.pid);
+    return info !== null && info !== "uninspectable" && info.path === launch!.qemu.path;
   }
 }

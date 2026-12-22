@@ -272,7 +272,7 @@ are not used for held commands or for anything else inside a lock section.
 
 Every observation a lock section makes has a total time limit, so a wedged guest,
 adbd, console or host tool cannot keep the lock held: ADB server queries
-(`host:devices-l`) 10 s, guest shell commands (boot ID reads, marker writes,
+(`host:devices`) 10 s, guest shell commands (boot ID reads, marker writes,
 read-backs and compare-and-delete) 15 s, console `avd name` 5 s, and `ps`, `lsof`,
 `sysctl` and `lease-helper procinfo` 10 s each. Guest and server commands use the
 package's own ADB socket client against the record's endpoint, not
