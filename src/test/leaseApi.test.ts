@@ -4,7 +4,7 @@
 // same calls run unleased; the public surface is exactly scripts/public-exports.json.
 import { afterEach, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as pkg from "../index.js";
@@ -12,7 +12,7 @@ import { getDefaultRuntimeConfig, type RuntimeConfig } from "../index.js";
 import type { ProcessResult } from "../processRunner.js";
 import { probeHelper } from "../lease/backend.js";
 import { ContainmentAllowlist } from "../lease/containment.js";
-import { discoverAvds, leaseAvdHome } from "../lease/discovery.js";
+import { discoverAvds, leaseAvdHome, sdkFilesConsistent } from "../lease/discovery.js";
 import { LeaseEngine } from "../lease/engine.js";
 import { LeaseStore } from "../lease/store.js";
 import { FakeLeaseHost } from "./fakes/FakeLeaseHost.js";
@@ -187,6 +187,41 @@ describe("on a supported Mac", () => {
     addAvd("Pixel");
     host.sdkExit = { exitCode: 1, stderr: "Error: cannot delete" };
     assert.equal((await rejects(pkg.deleteAvd(config, "Pixel"), "EMULATOR_DELETE_FAILED")).message, "Error: cannot delete");
+  });
+
+  test("a half-removed AVD counts as existing: create refuses before any download, and a failed delete leaves its name usable", async () => {
+    const previous = process.env.ANDROID_AVD_HOME;
+    process.env.ANDROID_AVD_HOME = avds;
+    host.pathExists = existsSync;
+    useSupportedBackend(new LeaseEngine({ host, store: new LeaseStore(root), containment: new ContainmentAllowlist([]), avdHome: avds, sdkFilesConsistent: async (record) => sdkFilesConsistent(record, avds) }));
+    try {
+      writeFileSync(join(avds, "NoDirectory.ini"), `path=${join(avds, "NoDirectory.avd")}\n`);
+      mkdirSync(join(avds, "NoIni.avd"));
+      writeFileSync(join(avds, "NoIni.avd", "config.ini"), "abi.type=arm64-v8a\n");
+      for (const name of ["NoDirectory", "NoIni"]) {
+        assert.equal((await pkg.inspectConfiguredAvd(name)).exists, true);
+        await rejects(pkg.createAvd(config, { name, systemImage: image, deviceProfile: "pixel_7", dataPartitionSize: "12G" }), "ANDROID_AVD_ALREADY_EXISTS");
+      }
+      assert.deepEqual([runner.calls.filter((call) => call.command === config.sdkmanagerPath), host.sdkCommands], [[], []]);
+
+      host.sdkExit = { exitCode: 1, stderr: "Error: no Java runtime" };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        assert.equal((await rejects(pkg.deleteAvd(config, "NoDirectory"), "EMULATOR_DELETE_FAILED")).message, "Error: no Java runtime");
+      }
+      host.sdkExit = null;
+      host.sdkEffect = () => rmSync(join(avds, "NoDirectory.ini"));
+      await pkg.deleteAvd(config, "NoDirectory");
+
+      // A command that breaks a whole AVD still keeps its record, with the tool's error.
+      addAvd("Whole");
+      writeFileSync(join(avds, "Whole.ini"), `path=${join(avds, "Whole.avd")}\n`);
+      host.sdkEffect = () => { rmSync(join(avds, "Whole.ini")); host.sdkExit = { exitCode: 1, stderr: "Error: disk" }; };
+      const error = await rejects(pkg.deleteAvd(config, "Whole"), "LEASE_NOT_GONE");
+      assert.equal((error.details as { stderr: string }).stderr, "Error: disk");
+    } finally {
+      host.sdkExit = null;
+      if (previous === undefined) delete process.env.ANDROID_AVD_HOME; else process.env.ANDROID_AVD_HOME = previous;
+    }
   });
 
   test("an SDK tool found through PATH is run by its absolute path; a missing one is refused before any download", async () => {

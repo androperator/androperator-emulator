@@ -1156,6 +1156,13 @@ describe("engine review round 1", () => {
     });
   }
 
+  test("create refuses an existing name whose default directory belongs to another AVD", async () => {
+    host.addAvd("Y", { path: "/avds/X.avd" });
+    host.addAvd("X", { path: "/elsewhere/X.avd" });
+    await rejects(engine.sdkMutation("create", "X", "/sdk/avdmanager", ["create", "avd", "-n", "X"]), "ANDROID_AVD_ALREADY_EXISTS");
+    assert.equal(host.lastSdkEnv, undefined);
+  });
+
   test("a guarded replace refuses a path argument, and records the directory it will write", async () => {
     await rejects(engine.sdkMutation("replace", "Z", "/sdk/avdmanager", ["create", "avd", "--force", "-n", "Z", "--path", "/avds/Y.avd"]), "INVALID_ARGUMENT");
     host.sdkGroupSurvivors = 1;

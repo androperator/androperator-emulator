@@ -641,7 +641,9 @@ Only these `avdmanager` operations write `sdk` records.
 | any, running | refuse `EMULATOR_ALREADY_RUNNING` |
 | none or `idle`, not running | write `sdk/writing` (successor first), run the SDK command as a held command with a 120 s limit (the record stores helper and child identities and process group before permission), wait for `hold` to exit (the writer is then gone by R4's condition; if the exit report names `groupSurvivors`, keep the record for R4 and recover rather than removing it), reconcile files, and remove the record if they are consistent; if not, keep it for `lease recover` to report. A command that reached its limit (the helper terminated its group) fails `LEASE_COMMAND_TIMEOUT` after the same file check. If Node dies, the record stays until R4 or `lease recover` proves the writer gone. |
 
-`create` also checks the new name: an existing record or AVD with that name refuses.
+`create` also checks the new name: an existing record or AVD with that name refuses, and so
+does a half-removed AVD (only its `.ini`, or only its directory). `delete` accepts an AVD with an
+`.ini` and no usable directory. A command that fails on an already half-removed AVD leaves no record.
 `create` and `replace` write `<avd home>/<name>.avd`, whatever an existing `.ini` says, and
 `replace` deletes what is there. If that directory (symlinks resolved) is not the AVD's own,
 both refuse when another AVD, a record or a running emulator uses it, and neither accepts a

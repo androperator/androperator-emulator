@@ -81,7 +81,7 @@ export interface EngineDeps {
   host: LeaseHost;
   store: LeaseStore;
   containment: ContainmentAllowlist;
-  sdkFilesConsistent?: (record: Extract<LeaseFileRecord, { kind: "sdk" }>) => Promise<boolean>;
+  sdkFilesConsistent?: (record: Pick<Extract<LeaseFileRecord, { kind: "sdk" }>, "operation" | "name" | "path">) => Promise<boolean>;
   /** Where `create` places a new AVD's directory (`<avdHome>/<name>.avd`). */
   avdHome: string;
 }
@@ -1138,7 +1138,9 @@ export class LeaseEngine {
     if (operation !== "delete" && args.some((arg) => arg === "-p" || arg === "--path" || arg.startsWith("--path="))) {
       fail("INVALID_ARGUMENT", "A guarded create places the AVD in the AVD home; a path argument is not supported");
     }
-    const target = this.host.realPath(`${this.deps.avdHome.replace(/\/+$/, "")}/${name}.avd`);
+    const home = this.deps.avdHome.replace(/\/+$/, "");
+    const ini = `${home}/${name}.ini`;
+    const target = this.host.realPath(`${home}/${name}.avd`);
     // APFS is case-insensitive by default: compare directories without regard to case.
     const same = (path: string) => path.toLowerCase() === target.toLowerCase();
     const path = avd?.path ?? (creating ? target : `/nonexistent-avd/${name}`);
@@ -1161,12 +1163,17 @@ export class LeaseEngine {
       }
       // An AVD whose directory is gone or unreadable as one still has its `.ini`, and
       // avdmanager removes it by name.
-      if (operation === "delete" && !this.host.pathExists(`${this.deps.avdHome.replace(/\/+$/, "")}/${name}.ini`)) fail("EMULATOR_NOT_FOUND", `AVD ${name} does not exist`, { name });
+      if (operation === "delete" && !this.host.pathExists(ini)) fail("EMULATOR_NOT_FOUND", `AVD ${name} does not exist`, { name });
+    }
+    // A half-removed AVD (only its `.ini`, or only its directory) still has its name taken,
+    // as `inspect` reports and as avdmanager would refuse after any download.
+    const user = avds.find((a) => same(a.path));
+    if (operation === "create" && (avd || (!user && (this.host.pathExists(ini) || this.host.pathExists(target))))) {
+      fail("ANDROID_AVD_ALREADY_EXISTS", `AVD ${name} already exists; set replace only to discard its data`, { name });
     }
     if (creating || (operation === "replace" && !same(path))) {
       // The directory avdmanager will write, deleting what is there on a replace, must
       // belong to no other AVD, record or emulator.
-      const user = avds.find((a) => same(a.path));
       if (user) fail("INVALID_ARGUMENT", `${target} is the directory of ${user.name}`, { avd: user.name, path: target });
       await this.reconcile(s, target);
       this.conflictCheck(s, target);
@@ -1175,7 +1182,6 @@ export class LeaseEngine {
     }
     const stored = avd ? s.of(avd.path).records[0] : undefined;
     const record = stored?.record;
-    if (operation === "create" && avd) fail("ANDROID_AVD_ALREADY_EXISTS", `AVD ${name} already exists; set replace only to discard its data`, { name });
     if (record?.kind === "lease") fail("LEASE_HELD", `${name} is leased`, { lease: record.id });
     if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} is reserved`, { record: record.id });
     if (avd && (await s.see.isRunning(avd.path, s.records))) fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
@@ -1197,7 +1203,7 @@ export class LeaseEngine {
       // mutation, whatever the command's exit status: nothing is configured on top of it.
       if (!settled) {
         fail("LEASE_NOT_GONE", `${operation} ${name} finished, but its writer or the AVD files are not confirmed settled; the record is kept`, {
-          name, recover: true, exitCode: result.exitCode, groupSurvivors: result.groupSurvivors ?? 0, exitReported: result.exitReported !== false,
+          name, recover: true, exitCode: result.exitCode, groupSurvivors: result.groupSurvivors ?? 0, exitReported: result.exitReported !== false, stderr: result.stderr?.trim() ?? "",
         });
       }
       if (result.ok && result.exitCode === 0 && options.configure) {
@@ -1228,6 +1234,8 @@ export class LeaseEngine {
     const now = this.host.now();
     const hostBoot = await s.see.hostBoot();
     let sdk: Extract<LeaseFileRecord, { kind: "sdk" }> | undefined;
+    const consistent = async () => (await this.deps.sdkFilesConsistent?.({ operation, name, path })) ?? true;
+    const wasConsistent = await consistent();
     const result = await s.lock.heldSdk(program, args, (helper, child, pgid) => {
       sdk = {
         schema: 2, kind: "sdk", id: `res-${this.host.randomHex()}`, avd: name, path, state: "writing", endpoint: this.host.endpoint.key,
@@ -1237,9 +1245,10 @@ export class LeaseEngine {
     }, { ANDROID_AVD_HOME: this.deps.avdHome });
     // Reconcile the AVD files: an inconsistent result keeps the record for recover to report.
     // Members left in the group after hold's kills may still write: keep the record for
-    // R4 and recover. Otherwise the writer is gone; consistent files remove the record.
+    // R4 and recover. Otherwise the writer is gone; consistent files remove the record, and
+    // so does a failed command on an AVD that was already half removed: it is no worse.
     // A missing exit report (the helper was killed, or a wait failed) proves nothing about the writer.
-    if (sdk && !result.groupSurvivors && result.exitReported !== false && (await (this.deps.sdkFilesConsistent ?? (async () => true))(sdk))) s.remove(s.require(sdk.id));
+    if (sdk && !result.groupSurvivors && result.exitReported !== false && ((await consistent()) || (!wasConsistent && !result.timedOut && result.exitCode !== 0))) s.remove(s.require(sdk.id));
     if (result.timedOut) fail("LEASE_COMMAND_TIMEOUT", `${operation} ${name} reached its time limit and was terminated`, { recover: !!(sdk && s.find(sdk.id)) });
     return { result, settled: !!sdk && !s.find(sdk.id) };
   }

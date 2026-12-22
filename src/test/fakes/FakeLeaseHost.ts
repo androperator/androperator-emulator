@@ -197,6 +197,7 @@ export class FakeLeaseHost implements LeaseHost {
         this.sdkCommands.push(_args);
         if (this.sdkExit) return { ok: false, stdout: "progress", ...this.sdkExit } as HeldResult;
         this.sdkEffect?.(_program, _args);
+        if (this.sdkExit) return { ok: false, stdout: "progress", ...(this.sdkExit as { exitCode: number; stderr: string }) } as HeldResult;
         return { ok: true, stdout: "", exitCode: 0, groupSurvivors: this.sdkGroupSurvivors } as HeldResult;
       },
       launch: async (request: LaunchRequest, progress: LaunchProgress): Promise<LaunchOutcome> => {
