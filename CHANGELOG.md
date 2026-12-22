@@ -7,12 +7,14 @@
   `started: false`. It used to fail with `EMULATOR_ALREADY_RUNNING`.
 - **Breaking:** On macOS on Apple silicon, commands that create, start, stop, change or
   delete an emulator refuse one that another task has leased, and need the native lease
-  helper that this package includes. `dhu-start` refuses a phone that is leased or on hold.
+  helper that this package includes. `storage` also refuses an emulator that is running.
+  `dhu-start` needs the helper too, and refuses a phone that is leased or on hold.
 - **Breaking:** Remove `startAvd`, `stopAvd` and `runAndroidSdkTool` from the library. Use
   `startEmulator` and `stopEmulator`; change device settings with `pinTarget` and
   `writeDeviceSetting`. `setAvdDataPartitionSize` takes the runtime configuration first.
 - **Breaking:** On macOS on Apple silicon, a runtime configuration with its own `runner`
-  or `adb` must set `adbEndpoint` before it can change an emulator.
+  or `adb` must set `adbEndpoint` before it can change an emulator or run the Desktop
+  Head Unit.
 - Add leases, so that parallel agents never share an emulator: `lease acquire`, `check`,
   `renew`, `restart`, `release`, `recover`, `status` and `maintenance`.
 - Lease a physical phone by its serial with `lease acquire --phone`. A phone's owner can
