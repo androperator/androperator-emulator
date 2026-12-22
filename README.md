@@ -12,7 +12,7 @@ npm ci
 npm run build
 npm test
 npm pack
-npm install -g ./androperator-emulator-0.4.0.tgz
+npm install -g ./androperator-emulator-0.4.1.tgz
 androperator-emulator --version
 ```
 
@@ -21,7 +21,7 @@ plain `npm pack` leaves out; without it they refuse `LEASE_HELPER_UNAVAILABLE`. 
 build the archive with the Xcode command-line tools installed, in place of `npm pack`:
 
 ```sh
-npm run release:pack -- --with-helper ./androperator-emulator-0.4.0.tgz
+npm run release:pack -- --with-helper ./androperator-emulator-0.4.1.tgz
 ```
 
 To run `node dist/cli.js` from the checkout, stage the helper once with
