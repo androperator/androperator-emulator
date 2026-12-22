@@ -83,6 +83,8 @@ export class FakeLeaseHost implements LeaseHost {
   /** After a console kill, the emulator lingers offline with a dead console for this long. */
   killLingerMs = 0;
   existingPaths = new Set<string>();
+  /** Symlinks: path to target. */
+  links = new Map<string, string>();
   private pid = 1000;
   private hex = 0;
   /** Whether a lock section is running. */
@@ -105,6 +107,7 @@ export class FakeLeaseHost implements LeaseHost {
   at(delayMs: number, run: () => void): void { this.timers.push({ at: this.clock + delayMs, run }); }
   randomHex(): string { return (++this.hex).toString(16).padStart(8, "0"); }
   thisHost(): string { return "test-mac"; }
+  realPath(path: string): string { return this.links.get(path) ?? path; }
   pathExists(path: string): boolean { return this.existingPaths.has(path); }
   async hostBoot(): Promise<string> { return this.boot; }
 

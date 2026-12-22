@@ -98,6 +98,7 @@ export class NodeHost implements LeaseHost {
   randomHex(): string { return randomBytes(4).toString("hex"); }
   thisHost(): string { return hostname(); }
   pathExists(path: string): boolean { return existsSync(path); }
+  realPath(path: string): string { try { return realpathSync.native(path); } catch { return path; } }
 
   async hostBoot(): Promise<string> {
     const { stdout } = await run("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"]);

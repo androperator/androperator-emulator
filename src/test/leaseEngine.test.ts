@@ -9,7 +9,7 @@ import { ContainmentAllowlist } from "../lease/containment.js";
 import { LeaseEngine, type AcquireRequest } from "../lease/engine.js";
 import { LeaseStore } from "../lease/store.js";
 import type { LeaseFileRecord } from "../lease/records.js";
-import { FakeLeaseHost } from "./fakes/FakeLeaseHost.js";
+import { FakeLeaseHost, type FakeEmulator } from "./fakes/FakeLeaseHost.js";
 
 let root: string;
 let host: FakeLeaseHost;
@@ -1043,6 +1043,79 @@ describe("engine review round 1", () => {
     host.sdkGroupSurvivors = 1;
     await engine.sdkMutation("create", "Fresh", "/sdk/avdmanager", ["create", "avd", "-n", "Fresh"]);
     assert.equal((record("Fresh") as { path: string }).path, "/avds/Fresh.avd");
+  });
+
+  for (const [layout, setUp] of [
+    ["no AVD has the name", () => undefined],
+    ["the AVD of that name lives elsewhere", () => { host.addAvd("X", { path: "/elsewhere/X.avd" }); }],
+    ["the default directory is a link to the other AVD's", () => { host.avdList = []; host.addAvd("Y"); host.links.set("/avds/X.avd", "/avds/Y.avd"); }],
+  ] as const) {
+    test(`a guarded replace never writes a directory another AVD uses: ${layout}`, async () => {
+      // `create --force --name X` deletes and recreates X.avd, whatever X.ini says.
+      host.addAvd("Y", { path: "/avds/X.avd" });
+      setUp();
+      const lease = await acquire({ avd: "Y" });
+      const error = await rejects(engine.sdkMutation("replace", "X", "/sdk/avdmanager", ["create", "avd", "--force", "-n", "X"]), "INVALID_ARGUMENT");
+      assert.equal((error.details as { avd: string }).avd, "Y");
+      assert.equal(host.lastSdkEnv, undefined, "avdmanager never ran");
+      assert.equal(record("Y").id, lease.lease);
+    });
+  }
+
+  test("a guarded replace refuses a path argument, and records the directory it will write", async () => {
+    await rejects(engine.sdkMutation("replace", "Z", "/sdk/avdmanager", ["create", "avd", "--force", "-n", "Z", "--path", "/avds/Y.avd"]), "INVALID_ARGUMENT");
+    host.sdkGroupSurvivors = 1;
+    await engine.sdkMutation("replace", "Fresh", "/sdk/avdmanager", ["create", "avd", "--force", "-n", "Fresh"]);
+    assert.equal((record("Fresh") as { path: string }).path, "/avds/Fresh.avd");
+  });
+
+  test("a guarded replace of an AVD in its own default directory still runs", async () => {
+    host.addAvd("Pixel");
+    await engine.sdkMutation("replace", "Pixel", "/sdk/avdmanager", ["create", "avd", "--force", "-n", "Pixel"]);
+    assert.ok(host.lastSdkEnv);
+    host.addAvd("Moved", { path: "/elsewhere/Moved.avd" });
+    host.lastSdkEnv = undefined;
+    await engine.sdkMutation("replace", "Moved", "/sdk/avdmanager", ["create", "avd", "--force", "-n", "Moved"]);
+    assert.ok(host.lastSdkEnv);
+  });
+
+  /** Runs `change` just before the marker write of the next finalize. */
+  const atMarkerWrite = (change: (emulator: FakeEmulator) => void) => {
+    const shell = host.shell.bind(host);
+    host.shell = async (serial, command) => {
+      if (command.startsWith("echo ")) { host.shell = shell; change(host.emulator(serial)!); }
+      return shell(serial, command);
+    };
+  };
+  const idlePixel = async () => {
+    host.addAvd("Pixel");
+    await engine.release({ lease: (await acquire({ avd: "Pixel" })).lease });
+  };
+
+  test("a handoff that cannot write the marker leaves the emulator idle for the next caller", async () => {
+    await idlePixel();
+    const shell = host.shell.bind(host);
+    host.shell = async (serial, command) => command.startsWith("echo ") ? { exitCode: 1, stdout: "", stderr: "" } : shell(serial, command);
+    await rejects(acquire({ avd: "Pixel" }), "LEASE_HANDOFF_FAILED");
+    assert.equal(record("Pixel").kind, "idle");
+    host.shell = shell;
+    assert.equal((await acquire({ avd: "Pixel" })).adopted, true);
+  });
+
+  test("a handoff whose emulator rebooted marks the lease failed and says why", async () => {
+    await idlePixel();
+    atMarkerWrite((emulator) => { emulator.bootId = host.newBootId(); });
+    const error = await rejects(acquire({ avd: "Pixel" }), "LEASE_BOOT_UNCONFIRMED");
+    const left = record("Pixel") as { id: string; kind: string; state: string };
+    assert.deepEqual([left.kind, left.state, left.id], ["lease", "failed", (error.details as { lease: string }).lease]);
+  });
+
+  test("a new lease whose marker cannot be written is marked failed", async () => {
+    host.addAvd("Pixel");
+    const shell = host.shell.bind(host);
+    host.shell = async (serial, command) => command.startsWith("echo ") ? { exitCode: 1, stdout: "", stderr: "" } : shell(serial, command);
+    await rejects(acquire({ avd: "Pixel" }), "LEASE_MARKER_FAILED");
+    assert.equal((record("Pixel") as { state: string }).state, "failed");
   });
 
   test("an SDK command whose helper gave no exit report keeps its record", async () => {

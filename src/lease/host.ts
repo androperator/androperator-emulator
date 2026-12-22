@@ -88,6 +88,8 @@ export interface LeaseHost {
   resolveAvd(name: string): Promise<string | null>;
   thisHost(): string;
   pathExists(path: string): boolean;
+  /** The path with symlinks resolved and its on-disk letter case; as given if nothing is there. */
+  realPath(path: string): string;
 
   /** Throws on ADB failure; never returns an empty list for a failed query. */
   adbDevices(): Promise<AdbDevice[]>;

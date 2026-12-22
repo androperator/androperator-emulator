@@ -392,7 +392,8 @@ export class LeaseEngine {
           } else {
             s.write(withState(record as LeaseFileRecord, "failed", { session: null, note: message }));
           }
-          fail("LEASE_HANDOFF_FAILED", `${record.avd} could not be handed over: ${message}`, { lease: id });
+          if (still) fail("LEASE_HANDOFF_FAILED", `${record.avd} could not be handed over: ${message}`, { lease: id });
+          fail(code, `${message}; lease ${id} marked failed`, { lease: id });
         }
         const { expected: _e, ...rest } = record;
         void _e;
@@ -1044,13 +1045,17 @@ export class LeaseEngine {
   async sdkMutation(operation: "create" | "replace" | "delete", name: string, program: string, args: string[]) {
     return this.section(async (s, avds) => {
       const avd = findAvd(avds, name);
-      // `create` writes `<avd home>/<name>.avd`; a path argument would put it where the
-      // package cannot check it.
-      if (operation === "create" && args.some((arg) => arg === "-p" || arg === "--path" || arg.startsWith("--path="))) {
+      // A replace of a name that is not an AVD creates it: it gets create's checks.
+      const creating = !avd && operation !== "delete";
+      // Create and replace write `<avd home>/<name>.avd`, whatever an existing `.ini` says;
+      // a path argument would put it where the package cannot check it.
+      if (operation !== "delete" && args.some((arg) => arg === "-p" || arg === "--path" || arg.startsWith("--path="))) {
         fail("INVALID_ARGUMENT", "A guarded create places the AVD in the AVD home; a path argument is not supported");
       }
-      const target = `${this.deps.avdHome.replace(/\/+$/, "")}/${name}.avd`;
-      const path = avd?.path ?? (operation === "create" ? target : `/nonexistent-avd/${name}`);
+      const target = this.host.realPath(`${this.deps.avdHome.replace(/\/+$/, "")}/${name}.avd`);
+      // APFS is case-insensitive by default: compare directories without regard to case.
+      const same = (path: string) => path.toLowerCase() === target.toLowerCase();
+      const path = avd?.path ?? (creating ? target : `/nonexistent-avd/${name}`);
       if (avd) {
         await this.reconcile(s, avd.path);
         this.conflictCheck(s, avd.path);
@@ -1069,10 +1074,9 @@ export class LeaseEngine {
           fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
         }
       }
-      if (operation === "create" && !avd) {
-        // The directory create will write must belong to no other AVD, record or emulator.
-        // APFS is case-insensitive by default: compare directories without regard to case.
-        const same = (path: string) => path.toLowerCase() === target.toLowerCase();
+      if (creating || (operation === "replace" && !same(path))) {
+        // The directory avdmanager will write, deleting what is there on a replace, must
+        // belong to no other AVD, record or emulator.
         const user = avds.find((a) => same(a.path));
         if (user) fail("INVALID_ARGUMENT", `${target} is the directory of ${user.name}`, { avd: user.name, path: target });
         await this.reconcile(s, target);
