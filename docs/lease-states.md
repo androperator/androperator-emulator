@@ -715,8 +715,8 @@ device whose `ro.kernel.qemu` or `ro.boot.qemu` is `1` is an emulator attached o
 | The name given | Result |
 | --- | --- |
 | an `emulator-<port>` serial, or a device that is an emulator | refuse `INVALID_ARGUMENT` |
-| an ADB name whose device is not in state `device` or does not answer | refuse `PHONE_NOT_CONNECTED` |
-| the hardware serial or an ADB name of one connected phone | that phone |
+| the hardware serial or an ADB name of one connected phone | that phone, even when another of its connections (its USB name is also its hardware serial) does not answer |
+| an ADB name that matches no phone above, whose device is not in state `device` or does not answer | refuse `PHONE_NOT_CONNECTED` |
 | an ADB name of one phone that is also another's hardware serial | refuse `PHONE_UNIDENTIFIED` |
 | no connected phone | refuse `PHONE_NOT_CONNECTED`; `details.unreadable` lists devices that could not be read |
 
@@ -733,6 +733,7 @@ some devices share a factory serial. A phone is never picked for the caller.
 | `lease renew`, `lease release` | The phone need not be connected. |
 | `lease release --stop`, `lease restart`, `stop --lease`, `start --lease`, pinned targets, `lease check --avd` | refuse `LEASE_WRONG_DEVICE` |
 | `lease hold --phone S` | Writes a `hold`, which replaces a lease at once: its holder's next command fails `PHONE_ON_HOLD`. The result names the ended lease. Holding again keeps the first hold's time and ended lease, and its note unless a new one is given. |
+| `dhu-start S [--lease ID]` | The package's only command that uses a phone. Before it sends the phone anything but the reads above, a hold refuses `PHONE_ON_HOLD`, and a lease refuses `LEASE_HELD` unless `--lease` names it and it is live. A phone that cannot be read refuses `PHONE_NOT_CONNECTED`. A hold or an expiry does not stop a head unit that is already running. An emulator's lease is checked only when `--lease` is given. |
 | `lease unhold --phone S` | Removes a hold, never a lease. The ended lease does not come back (`LEASE_NOT_FOUND`). |
 
 Hold and unhold accept a recorded phone that is not connected, by its hardware serial, and

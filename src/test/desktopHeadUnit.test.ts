@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,6 +6,10 @@ import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { getDefaultRuntimeConfig, desktopHeadUnitStatus, installDesktopHeadUnit, runDesktopHeadUnit } from "../index.js";
 import { FakeProcessRunner } from "./fakes/FakeProcessRunner.js";
+import { useUnleasedBackend } from "./fakes/leaseBackends.js";
+
+// Phone holds and leases against DHU: leasePhones.test.ts.
+beforeEach(() => useUnleasedBackend());
 
 async function fixture() {
   const sdkRoot = await mkdtemp(join(tmpdir(), "dhu-test-"));
@@ -90,7 +94,7 @@ test("CLI SIGTERM stops its DHU child and removes the allocated tunnel", async (
     const adb = join(f.sdkRoot, "adb");
     await writeFile(adb, `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs';\nconst a=process.argv.slice(2);\nif(a.includes('get-state')) console.log('device');\nelse if(a.includes('--remove')) writeFileSync(${JSON.stringify(cleanup)}, a.join(' '));\nelse console.log('41300');\n`, { mode: 0o700 });
     await writeFile(f.executable, `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, String(process.pid));\nsetInterval(()=>{},1000);\n`, { mode: 0o700 });
-    const cli = spawn(process.execPath, [new URL("../cli.js", import.meta.url).pathname, "dhu-start", "test-phone"], {
+    const cli = spawn(process.execPath, ["--import", new URL("./fakes/unleasedPreload.js", import.meta.url).href, new URL("../cli.js", import.meta.url).pathname, "dhu-start", "test-phone"], {
       env: { ...process.env, ANDROID_HOME: f.sdkRoot, ADB_PATH: adb }, stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "";

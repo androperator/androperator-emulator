@@ -1,6 +1,8 @@
 import { access, chmod, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { guard } from "./lease/guard.js";
+import { fail } from "./lease/errors.js";
 import type { RuntimeConfig } from "./runtimeConfig.js";
 
 export const desktopHeadUnitPackage = "extras;google;auto";
@@ -35,12 +37,19 @@ function validateSerial(serial: string) {
   if (!serial.trim() || serial.startsWith("-") || /[\s\x00]/.test(serial)) throw { code: "INVALID_ARGUMENT", message: "A nonblank ADB device serial is required." };
 }
 
-export async function runDesktopHeadUnit(config: RuntimeConfig, serial: string, signal?: AbortSignal) {
+/** On supported Macs, refuses a phone that is on hold or leased; its holder passes `lease`. */
+export async function runDesktopHeadUnit(config: RuntimeConfig, serial: string, signal?: AbortSignal, options: { lease?: string } = {}) {
   validateSerial(serial);
+  const guarded = guard(config);
+  if (!guarded && options.lease !== undefined) fail("LEASE_UNSUPPORTED_PLATFORM", "Emulator leases are supported on macOS on Apple silicon only");
   const status = await desktopHeadUnitStatus(config);
   if (!status.executableReady) throw { code: "DHU_NOT_INSTALLED", message: "Install the Android Auto Desktop Head Unit first. If already installed, make its binary executable." };
   const state = await config.runner.run(config.adbPath, ["-s", serial, "get-state"]);
   if (state.code !== 0 || state.stdout.trim() !== "device") throw { code: "DHU_DEVICE_UNAVAILABLE", message: state.stderr || "Selected device is offline or unauthorized." };
+  if (guarded) { // get-state started the ADB server
+    if (!/^emulator-\d+$/.test(serial)) await guarded.engine.phones.permit(serial, options.lease);
+    else if (options.lease !== undefined) await guarded.engine.check({ lease: options.lease, serial });
+  }
   if (signal?.aborted) return { serial, stopped: true };
   // ADB allocates a free port without replacing any existing forward.
   const forward = await config.runner.run(config.adbPath, ["-s", serial, "forward", "tcp:0", "tcp:5277"]);

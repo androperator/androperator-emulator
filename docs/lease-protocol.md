@@ -411,5 +411,7 @@ SDK surface keeps read-only operations. `stopAvd(config, name)` is replaced by
 `stopEmulator(config, {serial})`. A packed-library check proves that raw launch,
 AVD mutation and emulator stop are unreachable through the public surface, with
 the Desktop Head Unit exports (SDK extra install, ADB forward) accounted for
-explicitly. On Linux and Intel Macs these functions run unleased with the same
+explicitly. On supported Macs `runDesktopHeadUnit(config, serial, signal?, {lease?})`
+refuses a phone that is on hold or leased by someone else, so an injected runner must
+declare `adbEndpoint` for it too. On Linux and Intel Macs these functions run unleased with the same
 arguments and the same option allowlist.

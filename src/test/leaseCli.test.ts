@@ -40,7 +40,7 @@ test("malformed lease and guarded commands are usage errors", () => {
     ["lease", "acquire", "--purpose", "p", "--phone", "R5", "--avd", "A"], ["lease", "acquire", "--purpose", "p", "--phone", "R5", "--take-running"],
     ["lease", "acquire", "--purpose", "p", "--phone", "R5", "--boot-timeout", "5m"], ["lease", "status", "--phone", "R5"],
     ["lease", "hold"], ["lease", "hold", "--phone", "R5", "--note", ""], ["lease", "hold", "--phone", "R5", "--purpose", "p"],
-    ["lease", "unhold"], ["lease", "unhold", "--phone", "R5", "--note", "n"],
+    ["dhu-start", "R5", "--lease", "nope"], ["lease", "unhold"], ["lease", "unhold", "--phone", "R5", "--note", "n"],
     ["lease", "acquire", "--purpose", "p", "--port", "5555"], ["lease", "acquire", "--purpose", "p", "--port", "5586"],
     ["lease", "acquire", "--purpose", "p", "--api", "0"], ["lease", "acquire", "--purpose", "p", "--form", "watch"],
     ["lease", "acquire", "--purpose", "p", "--ttl", "5x"], ["lease", "acquire", "--purpose", "p", "--ttl", "99999999999h"],

@@ -42,7 +42,8 @@ export class PhoneLeases {
 
   // --- finding a phone (never under the lock) -------------------------------
 
-  private async transports(): Promise<Transport[]> {
+  /** Every connected device but `emulator-<port>`, or only the one named. */
+  private async transports(only?: string): Promise<Transport[]> {
     let devices;
     try {
       devices = await this.host.adbDevices();
@@ -50,7 +51,7 @@ export class PhoneLeases {
       fail("ADB_QUERY_FAILED", `adb devices failed: ${(error as Error).message}`);
     }
     // One unresponsive phone neither delays the others nor hides them.
-    return Promise.all(devices.filter(({ serial }) => !/^emulator-\d+$/.test(serial)).map(async ({ serial, state }): Promise<Transport> => {
+    return Promise.all(devices.filter(({ serial }) => (only === undefined || serial === only) && !/^emulator-\d+$/.test(serial)).map(async ({ serial, state }): Promise<Transport> => {
       if (state !== "device") return { serial, kind: "unreadable", reason: state };
       try {
         const { stdout } = await this.host.shell(serial, PROBE, PROBE_TIMEOUT_MS);
@@ -81,14 +82,19 @@ export class PhoneLeases {
     return { phone, model: own[0].model, serial, transports };
   }
 
+  private refuseUnreadable({ serial, reason }: { serial: string; reason: string }): never {
+    return fail("PHONE_NOT_CONNECTED", `${serial} cannot be read: ${reason}`, { unreadable: [{ serial, reason }] });
+  }
+
   /** The connected phone a caller names, by hardware serial or by any ADB name. */
   private async resolve(name: string): Promise<ConnectedPhone> {
     if (/^emulator-\d+$/.test(name)) fail("INVALID_ARGUMENT", `${name} is an emulator; lease its AVD instead`, { serial: name });
     const all = await this.transports();
     const listed = all.find((t) => t.serial === name);
     if (listed?.kind === "emulator") fail("INVALID_ARGUMENT", `${name} is an emulator; lease its AVD instead`, { serial: name });
-    if (listed?.kind === "unreadable") fail("PHONE_NOT_CONNECTED", `${name} cannot be read: ${listed.reason}`, { unreadable: [{ serial: name, reason: listed.reason }] });
     const matches = new Set(all.flatMap((t) => (t.kind === "phone" && (t.serial === name || t.phone === name) ? [t.phone] : [])));
+    // A phone's USB name is also its hardware serial: a bad cable must not hide it on Wi-Fi.
+    if (matches.size === 0 && listed?.kind === "unreadable") this.refuseUnreadable(listed);
     if (matches.size > 1) fail("PHONE_UNIDENTIFIED", `${name} names more than one connected phone`, { phones: [...matches] });
     return this.connected(all, [...matches][0] ?? name, name);
   }
@@ -183,6 +189,24 @@ export class PhoneLeases {
       if (this.host.now() >= deadline) throw retry;
       await this.host.sleep(RETRY_MS);
     }
+  }
+
+  /** Refuses a package command that uses the device on this ADB name while the phone is on
+   *  hold, or leased and `lease` is not that lease. */
+  async permit(serial: string, lease?: string): Promise<void> {
+    const [device] = await this.transports(serial);
+    if (!device) fail("PHONE_NOT_CONNECTED", `${serial} is not connected`, { unreadable: [] });
+    if (device.kind === "unreadable") this.refuseUnreadable(device);
+    await this.section(() => {
+      const record = device.kind === "phone" ? this.recordOf(device.phone)?.record : undefined;
+      if (record?.kind === "hold") this.refuseHeld(record);
+      if (lease !== undefined) {
+        if (this.live(lease).id !== record?.id) fail("LEASE_WRONG_DEVICE", `Lease ${lease} does not hold the phone on ${serial}`, { lease, serial });
+      } else if (device.kind === "phone") {
+        const outcome = this.available(device.phone, false);
+        if ("retry" in outcome) throw outcome.retry;
+      }
+    }, { exempt: true });
   }
 
   /** The lease is live, and the returned `serial` just reached that phone. */

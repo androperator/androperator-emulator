@@ -2,7 +2,8 @@
 // simulated host. The host throws if a phone is contacted while the fleet lock is held.
 import { afterEach, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as pkg from "../index.js";
@@ -176,6 +177,20 @@ describe("phone leases", () => {
     assert.deepEqual(files(), []);
   });
 
+  for (const [how, extra] of [["offline", { state: "offline" }], ["unauthorized", { state: "unauthorized" }], ["silent", { hung: true }]] as const) {
+    test(`a phone is still found by hardware serial over Wi-Fi while its cable is ${how}`, async () => {
+      const usb = host.addPhone(S22, extra);
+      host.addPhone(S22, { serial: WIFI });
+      const lease = await acquire();
+      assert.deepEqual([lease.phone, lease.serial], [S22, WIFI]);
+      assert.equal((await rejects(acquire(), "LEASE_HELD")).details.lease, lease.lease);
+      assert.equal((await pkg.holdPhone(config, { phone: S22 })).ended?.lease, lease.lease);
+      // Named by a connection that does not answer, and found by no other: refused.
+      usb.serial = "usb-other";
+      await rejects(acquire({ phone: "usb-other" }), "PHONE_NOT_CONNECTED");
+    });
+  }
+
   test("a phone that does not answer neither blocks nor hides the others", async () => {
     host.addPhone("HUNG", { hung: true });
     host.addPhone(S22);
@@ -192,6 +207,9 @@ describe("phone leases", () => {
     await rejects(pkg.restartLease(config, { lease }), "LEASE_WRONG_DEVICE");
     await rejects(pkg.releaseLease(config, { lease, stop: true }), "LEASE_WRONG_DEVICE");
     await rejects(pkg.stopEmulator(config, { serial: "emulator-5554", lease }), "LEASE_WRONG_DEVICE");
+    host.addAvd("Pixel");
+    await rejects(pkg.startEmulator(config, { name: "Pixel", lease }), "LEASE_WRONG_DEVICE");
+    assert.deepEqual(host.launches, []);
     await rejects(pkg.pinTarget(config, { lease }), "LEASE_WRONG_DEVICE");
     await rejects(pkg.checkLease(config, { lease, serial: "OTHER" }), "LEASE_WRONG_DEVICE");
     await rejects(pkg.checkLease(config, { lease, avds: ["Pixel"] }), "LEASE_WRONG_DEVICE");
@@ -282,6 +300,80 @@ describe("holds", () => {
     await pkg.holdPhone(config, { phone: S22 });
     await pkg.setLeaseMaintenance(config, false);
     assert.deepEqual(await pkg.setLeaseMaintenance(config, true, { requireEmpty: true }), { maintenance: true });
+  });
+});
+
+describe("the Desktop Head Unit", () => {
+  /** Runs DHU against `serial`; resolves whether its process started. */
+  async function headUnit(serial: string, lease?: string): Promise<boolean> {
+    const sdkRoot = mkdtempSync(join(root, "sdk-"));
+    mkdirSync(join(sdkRoot, "extras/google/auto"), { recursive: true });
+    writeFileSync(join(sdkRoot, "extras/google/auto/desktop-head-unit"), "fixture", { mode: 0o700 });
+    const runner = new FakeProcessRunner();
+    for (const stdout of ["device", "41234", ""]) runner.queueResult({ code: 0, stdout, stderr: "" });
+    let started = false;
+    runner.spawn = () => {
+      started = true;
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit("close", 0));
+      return child;
+    };
+    const dhu = getDefaultRuntimeConfig({ sdkRoot, runner, adbEndpoint: "tcp:127.0.0.1:5037" });
+    try {
+      await pkg.runDesktopHeadUnit(dhu, serial, undefined, { lease });
+      return started;
+    } catch (error) {
+      assert.equal(started, false);
+      assert.ok(!runner.calls.some((call) => call.args.includes("forward")), "nothing was sent to a refused phone");
+      throw error;
+    }
+  }
+
+  test("runs on a free phone, for the lease holder, and never on a held or someone else's phone", async () => {
+    host.addPhone(S22);
+    host.addPhone(S22, { serial: "10.0.0.5:5555" });
+    host.addPhone("OTHER");
+    assert.equal(await headUnit(S22), true);
+    const { lease } = await acquire();
+    const other = await acquire({ phone: "OTHER" });
+    assert.equal((await rejects(headUnit("10.0.0.5:5555"), "LEASE_HELD")).details.lease, lease);
+    assert.equal(await headUnit("10.0.0.5:5555", lease), true);
+    await rejects(headUnit(S22, other.lease), "LEASE_WRONG_DEVICE");
+    await pkg.holdPhone(config, { phone: S22 });
+    await rejects(headUnit(S22), "PHONE_ON_HOLD");
+    await rejects(headUnit(S22, lease), "PHONE_ON_HOLD");
+    await rejects(headUnit(S22, other.lease), "PHONE_ON_HOLD");
+    await pkg.unholdPhone(config, { phone: S22 });
+    await rejects(headUnit(S22, lease), "LEASE_NOT_FOUND");
+    await host.sleep(3_600_000);
+    await rejects(headUnit("OTHER", other.lease), "LEASE_EXPIRED");
+  });
+
+  test("a phone whose record cannot be looked up is refused, and only the named phone is read", async () => {
+    const phone = host.addPhone(S22, { hung: true });
+    host.addPhone("OTHER");
+    await rejects(headUnit(S22), "PHONE_NOT_CONNECTED");
+    phone.hung = false;
+    host.phoneCommands = [];
+    await headUnit(S22);
+    assert.equal(host.phoneCommands.length, 1);
+    // A phone without a usable hardware serial can have no record, so nothing holds it.
+    host.addPhone("", { serial: "blank" });
+    assert.equal(await headUnit("blank"), true);
+  });
+
+  test("on an emulator, checks the lease it is given", async () => {
+    host.addAvd("Pixel");
+    const { lease, serial } = await pkg.acquireLease(config, { avd: "Pixel", purpose: "test", owner });
+    assert.equal(await headUnit(serial, lease), true);
+    assert.equal(await headUnit(serial), true);
+    await rejects(headUnit("emulator-5580", lease), "LEASE_WRONG_DEVICE");
+  });
+
+  test("runs unleased where leases are unsupported, and refuses a lease ID there", async () => {
+    useUnleasedBackend();
+    assert.equal(await headUnit(S22), true);
+    await rejects(headUnit(S22, "0123abcd"), "LEASE_UNSUPPORTED_PLATFORM");
   });
 });
 

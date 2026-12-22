@@ -106,7 +106,7 @@ async function ordinary(config: ReturnType<typeof getDefaultRuntimeConfig>, comm
     images: ["installed"],
     create: ["image", "profile", "storage-size", "replace", "accept-licenses"],
     download: ["accept-licenses"], start: ["mode", "headless", "lease"], stop: ["serial", "device", "lease"],
-    wait: ["timeout-ms"], storage: ["storage-size"],
+    wait: ["timeout-ms"], "dhu-start": ["lease"], storage: ["storage-size"],
   };
   for (const flag of Object.keys(values)) {
     if (!["json", "output", ...(allowed[command] ?? [])].includes(flag)) usage(`--${flag} is not valid for ${command}; use ${commands[command as keyof typeof commands]}`);
@@ -120,11 +120,12 @@ async function ordinary(config: ReturnType<typeof getDefaultRuntimeConfig>, comm
     case "dhu-status": return desktopHeadUnitStatus(config);
     case "dhu-install": return installDesktopHeadUnit(config);
     case "dhu-start": {
+      const held = values.lease === undefined ? undefined : leaseId(values.lease);
       const controller = new AbortController();
       const stop = () => controller.abort();
       process.on("SIGTERM", stop);
       process.on("SIGINT", stop);
-      try { return await runDesktopHeadUnit(config, target, controller.signal); }
+      try { return await runDesktopHeadUnit(config, target, controller.signal, { lease: held }); }
       finally { process.removeListener("SIGTERM", stop); process.removeListener("SIGINT", stop); }
     }
     case "profiles": return { profiles: await listHardwareProfiles(config) };

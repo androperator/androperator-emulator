@@ -4,7 +4,7 @@
 export const CLI_NAME = "androperator-emulator";
 
 export const commands = {
-  "dhu-status": "dhu-status", "dhu-install": "dhu-install", "dhu-start": "dhu-start <serial>",
+  "dhu-status": "dhu-status", "dhu-install": "dhu-install", "dhu-start": "dhu-start <serial> [--lease ID]",
   profiles: "profiles", images: "images [--installed]",
   list: "list", inspect: "inspect <name>", status: "status",
   download: "download <system-image> [--accept-licenses]",

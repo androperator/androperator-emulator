@@ -283,7 +283,8 @@ mode, select **Start head unit server**, enable **Add new cars to Android Auto**
 and unlock the screen. Accept first-connection prompts on the device. See
 [Google's DHU guide](https://developer.android.com/training/cars/testing/dhu).
 
-`dhu-start` runs until the head unit closes. Ctrl-C stops it. It uses an
+`dhu-start` refuses a phone that is on hold or leased; pass `--lease ID` when the lease
+is yours. It runs until the head unit closes. Ctrl-C stops it. It uses an
 automatically allocated ADB forwarding port and removes that forward on exit,
 launch failure or interruption. Existing forwards are retained. The final JSON
 envelope confirms process exit, not a successful Android Auto handshake. DHU
