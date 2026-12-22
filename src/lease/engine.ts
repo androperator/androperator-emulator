@@ -505,11 +505,21 @@ export class LeaseEngine {
       const note = cause === "exited" ? "emulator exited during its boot" : "boot timed out";
       const failed = (details: Record<string, unknown> = {}) => fail(code, what,
         { lease: id, avd: record.avd, leaseKept: s.find(id) !== undefined, log, ...(cause === "exited" ? { exited: true } : {}), ...details });
+      // Another operation has taken over. What it left may be a launch that restart and release refuse.
+      const takenOver = async () => {
+        const kept = s.find(id)?.record as LeaseRecord | undefined;
+        if (!kept?.launch || kept.launch.registered) return failed();
+        const barrier = await s.goneOnce(kept).catch((error: unknown) => {
+          if (!isFailure(error)) throw error;
+          return "not-yet";
+        });
+        return failed(barrier === "gone" ? {} : { recover: true });
+      };
       if (record.state === "stopping") {
         if (await s.finishStopping(stored!)) s.remove(s.require(id));
-        return failed();
+        return takenOver();
       }
-      if (record.state !== "booting") return failed();
+      if (record.state !== "booting") return takenOver();
       const finishWithoutDevice = () => {
         const current = s.require(id);
         if (restarted) s.write(withState(current.record, "failed", { session: null, note }));

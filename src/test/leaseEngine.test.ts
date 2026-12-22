@@ -1948,6 +1948,13 @@ describe("which process is the launch's own emulator", () => {
     assert.deepEqual([record("Pixel").state, host.kills, host.signals], ["failed", [], []]);
   });
 
+  test("an unleased start's handle ends with its process group", async () => {
+    host.addAvd("Pixel");
+    const { handle } = await engine.startOrdinary({ name: "Pixel" });
+    host.processes.find((p) => p.pid === handle!.launch.pid)!.startSec += 1;
+    await rejects(engine.pinTarget({ handle: handle! }), "LEASE_TARGET_CHANGED");
+  });
+
   test("the launch's PID with another start time is not the launcher", async () => {
     host.addAvd("Pixel");
     host.nextLaunch = { execInPlace: NAMED, registerAfterMs: 3_000 };
@@ -2096,6 +2103,35 @@ describe("an emulator that exits during its boot", () => {
     const { details: got } = await failure(during);
     assert.deepEqual([got.exited, record("Pixel").state], [true, "stopping"]);
   });
+
+  for (const [other, act] of [
+    ["release", (lease: string) => engine.release({ lease })],
+    ["release --stop", (lease: string) => engine.release({ lease, stop: true })],
+    ["restart", (lease: string) => engine.restart({ lease })],
+  ] as const) {
+    test(`a ${other} during the boot leaves a record whose hint works`, async () => {
+      for (const outcome of ["exits", "hangs"] as const) {
+        for (const covered of [false, true]) {
+          if (covered) contained();
+          else engine = new LeaseEngine({ host, store, containment: new ContainmentAllowlist([]), avdHome: "/avds" });
+          const avd = `Pixel_${outcome}_${covered}`;
+          host.addAvd(avd);
+          host.nextLaunch = { registerAfterMs: null, bootAfterMs: null, ...(outcome === "exits" ? { exitAfterMs: 4_000 } : {}) };
+          const sleep = host.sleep.bind(host);
+          host.sleep = async (ms) => {
+            host.sleep = sleep;
+            await rejects(act(record(avd).id), "LEASE_NOT_GONE");
+            await sleep(ms);
+          };
+          const { details: got } = await failure(() => acquire({ avd, bootTimeoutSeconds: 30 }), outcome === "exits" ? "EMULATOR_START_FAILED" : "EMULATOR_BOOT_TIMEOUT");
+          const only = outcome === "hangs" || !covered;
+          assert.deepEqual([record(avd).state, got.leaseKept, got.recover], ["failed", true, only ? true : undefined], avd);
+          if (only) assert.equal((await engine.recover({ avd })).recovered, true);
+          else await engine.restart({ lease: got.lease as string });
+        }
+      }
+    });
+  }
 
   test("a starter that is killed after the exit leaves a record that recover clears", async () => {
     host.addAvd("Pixel");
