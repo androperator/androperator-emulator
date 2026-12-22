@@ -1021,8 +1021,8 @@ export class LeaseEngine {
       const record = stored?.record;
       if (record?.kind === "lease") fail("LEASE_HELD", `${name} was leased while this start waited`, { lease: record.id });
       if (record && record.kind !== "idle") fail("LEASE_RESERVED", `${name} was reserved while this start waited`, { record: record.id });
-      if (record?.kind === "idle" && (await s.inRecordedSession(record))) s.remove(stored);
       if (!(await stillOurs(s))) fail("EMULATOR_START_FAILED", `${serial} no longer runs the emulator this start selected`, { serial });
+      if (record?.kind === "idle" && (await s.inRecordedSession(record))) s.remove(stored);
     }, { exempt: true });
   }
 
@@ -1159,7 +1159,9 @@ export class LeaseEngine {
       if ((await s.see.adb()).some((entry) => sameName(entry.name, name)) || (await s.see.ps()).some((entry) => Observation.avdArgs(entry.args).some((arg) => sameName(arg, name)))) {
         fail("EMULATOR_ALREADY_RUNNING", `${name} is running`);
       }
-      if (operation === "delete") fail("EMULATOR_NOT_FOUND", `AVD ${name} does not exist`, { name });
+      // An AVD whose directory is gone or unreadable as one still has its `.ini`, and
+      // avdmanager removes it by name.
+      if (operation === "delete" && !this.host.pathExists(`${this.deps.avdHome.replace(/\/+$/, "")}/${name}.ini`)) fail("EMULATOR_NOT_FOUND", `AVD ${name} does not exist`, { name });
     }
     if (creating || (operation === "replace" && !same(path))) {
       // The directory avdmanager will write, deleting what is there on a replace, must

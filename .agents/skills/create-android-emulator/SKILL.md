@@ -13,7 +13,9 @@ This skill creates a device, not an Android UI automation workflow.
 
 Find an installed `androperator-emulator` and check `--version` and `--help`.
 In this library's source checkout, use `npm ci` if dependencies are missing,
-`npm run build`, then `node dist/cli.js` as the CLI. Outside the checkout, use
+`npm run build`, then `node dist/cli.js` as the CLI. On macOS on Apple silicon also run
+`npm run build:helper -- --stage` first: without the staged helper, lifecycle commands
+refuse `LEASE_HELPER_UNAVAILABLE`. Outside the checkout, use
 `npm install -g @androperator/emulator` when installation is within the request.
 Requires Node.js 24+, Android SDK tools and their Java runtime. Missing SDK or
 Java prerequisites should be reported before provisioning; the package does not

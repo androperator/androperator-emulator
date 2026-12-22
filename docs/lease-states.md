@@ -549,7 +549,7 @@ Afterwards: if any record was skipped or kept, fail with the first skip or keep
 reason (`LEASE_CONFLICTING_RECORDS` listing the files when more than one record
 remains), with `details.records` in the same shape as the success data.
 
-Residual risk, documented in the CLI help: a recorded identity can match a reused
+Residual risk: a recorded identity can match a reused
 PID only if the start time also matches to the microsecond.
 
 ### `lease status`

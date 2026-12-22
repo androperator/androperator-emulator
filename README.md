@@ -12,9 +12,20 @@ npm ci
 npm run build
 npm test
 npm pack
-npm install -g ./androperator-emulator-0.3.0.tgz
+npm install -g ./androperator-emulator-0.4.0.tgz
 androperator-emulator --version
 ```
+
+On macOS on Apple silicon, lifecycle commands need the native lease helper, which a
+plain `npm pack` leaves out; without it they refuse `LEASE_HELPER_UNAVAILABLE`. There,
+build the archive with the Xcode command-line tools installed, in place of `npm pack`:
+
+```sh
+npm run release:pack -- --with-helper ./androperator-emulator-0.4.0.tgz
+```
+
+To run `node dist/cli.js` from the checkout, stage the helper once with
+`npm run build:helper -- --stage`; `npm pack` removes it again.
 
 Install the published CLI with `npm install -g @androperator/emulator`.
 Consumers can also install the packed archive without this checkout or development

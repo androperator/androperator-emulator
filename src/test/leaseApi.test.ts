@@ -248,6 +248,23 @@ describe("on a supported Mac", () => {
     }
   });
 
+  test("delete removes an AVD whose directory is gone, as inspect reports it", async () => {
+    const previous = process.env.ANDROID_AVD_HOME;
+    process.env.ANDROID_AVD_HOME = avds;
+    try {
+      const ini = join(avds, "Broken.ini");
+      writeFileSync(ini, `path=${join(avds, "Broken.avd")}\n`);
+      host.existingPaths.add(ini);
+      assert.equal((await pkg.inspectConfiguredAvd("Broken")).exists, true);
+      await pkg.deleteAvd(config, "Broken");
+      assert.deepEqual(host.sdkCommands.at(-1), ["delete", "avd", "--name", "Broken"]);
+      await rejects(pkg.deleteAvd(config, "Missing"), "EMULATOR_NOT_FOUND");
+      assert.equal(host.sdkCommands.length, 1);
+    } finally {
+      if (previous === undefined) delete process.env.ANDROID_AVD_HOME; else process.env.ANDROID_AVD_HOME = previous;
+    }
+  });
+
   test("a relative owner worktree is recorded as an absolute path", async () => {
     addAvd("Pixel");
     await pkg.acquireLease(config, { purpose: "test", avd: "Pixel", owner: { worktree: "../wt" } });

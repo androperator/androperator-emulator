@@ -1686,6 +1686,17 @@ describe("phase 3: guarded ordinary start", () => {
       await rejects(acquire({ avd: "Pixel" }), "LEASE_RUNNING_UNLEASED");
     });
 
+    test(`a start that lost its ${kind} emulator leaves the replacement's idle record alone`, async () => {
+      prepare();
+      onceRegistered(async () => {
+        host.stopEmulator(host.emulator("emulator-5554")!);
+        await engine.release({ lease: (await acquire({ avd: "Pixel" })).lease });
+      });
+      await rejects(engine.startOrdinary({ name: "Pixel" }), "EMULATOR_START_FAILED");
+      assert.equal(record("Pixel").kind, "idle");
+      assert.equal((await acquire({ avd: "Pixel" })).adopted, true);
+    });
+
     test(`a start refuses its ${kind} emulator when a stop of it is unfinished`, async () => {
       prepare();
       onceRegistered(async () => {
