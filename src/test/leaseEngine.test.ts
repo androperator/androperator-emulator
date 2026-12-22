@@ -6,6 +6,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ContainmentAllowlist } from "../lease/containment.js";
+import { errorHint } from "../hints.js";
 import { LeaseEngine, type AcquireRequest } from "../lease/engine.js";
 import { LeaseStore } from "../lease/store.js";
 import type { LeaseFileRecord } from "../lease/records.js";
@@ -1207,7 +1208,8 @@ describe("engine review round 1", () => {
     await idlePixel();
     const shell = host.shell.bind(host);
     host.shell = async (serial, command) => command.startsWith("echo ") ? { exitCode: 1, stdout: "", stderr: "" } : shell(serial, command);
-    await rejects(acquire({ avd: "Pixel" }), "LEASE_HANDOFF_FAILED");
+    const failed = await rejects(acquire({ avd: "Pixel" }), "LEASE_HANDOFF_FAILED");
+    assert.equal((failed.details as { avd: string }).avd, "Pixel", "names the AVD to avoid");
     assert.equal(record("Pixel").kind, "idle");
     host.shell = shell;
     assert.equal((await acquire({ avd: "Pixel" })).adopted, true);
@@ -1549,6 +1551,27 @@ describe("spec audit", () => {
 });
 
 describe("phase 3: what a refusal tells the caller", () => {
+  test("following the hints clears the caller's own hung emulator", async () => {
+    host.addAvd("Pixel");
+    const { lease, serial } = await acquire({ avd: "Pixel" });
+    host.emulator(serial)!.survivesKill = true;
+    const hint = (error: Record<string, unknown>) => errorHint(error as { code: string })!;
+    // Twice, as the hint says; then recover, which waits for the stop to be five minutes old.
+    for (let i = 0; i < 2; i++) assert.match(hint(await rejects(engine.release({ lease, stop: true }), "LEASE_NOT_GONE")), /release --lease .* --stop.* five minutes.*lease recover --avd Pixel/s);
+    const early = hint(await rejects(engine.recover({ avd: "Pixel" }), "LEASE_HELD"));
+    assert.match(early, /five minutes/);
+    assert.doesNotMatch(early, /live lease/);
+    host.advance(5 * 60_000);
+    assert.equal((await engine.recover({ avd: "Pixel" })).recovered, true);
+    assert.deepEqual(records(), []);
+  });
+
+  test("recover on another holder's live lease is told to leave it", async () => {
+    host.addAvd("Pixel");
+    await acquire({ avd: "Pixel" });
+    assert.match(errorHint(await rejects(engine.recover({ avd: "Pixel" }), "LEASE_HELD") as { code: string })!, /live lease/);
+  });
+
   test("every refusal over a lease names its holder and never the ID as the caller's", async () => {
     host.addAvd("Pixel");
     const { lease, serial } = await acquire({ avd: "Pixel" });

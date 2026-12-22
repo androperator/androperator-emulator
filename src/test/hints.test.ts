@@ -18,7 +18,8 @@ const HINTED: Array<[string, string, Record<string, unknown>]> = [
   ["LEASE_HELD", "live", { holder: holder(null), retryable: true }],
   ["LEASE_HELD", "stale", { holder: holder("expired"), retryable: true }],
   ["LEASE_HELD", "transient", { retryable: true }],
-  ["LEASE_HELD", "recover", { records: [entry], files: [] }],
+  ["LEASE_HELD", "recover", { records: [{ ...entry, code: "LEASE_HELD", state: "ready" }], files: [] }],
+  ["LEASE_HELD", "recover too early", { records: [{ ...entry, code: "LEASE_HELD", state: "stopping" }], files: [] }],
   ["LEASE_RESERVED", "recover", { records: [entry], files: [] }],
   ["ADB_QUERY_FAILED", "recover", { records: [entry], files: [] }],
   ["LEASE_ENDPOINT_MISMATCH", "recover", { records: [entry], files: [] }],
@@ -42,7 +43,7 @@ const HINTED: Array<[string, string, Record<string, unknown>]> = [
   ["LEASE_WRONG_DEVICE", "asked for another", { lease: L, serial: "emulator-5554" }],
   ["LEASE_WRONG_DEVICE", "taken over", { lease: L }],
   ["LEASE_MARKER_MISMATCH", "", { lease: L }], ["LEASE_REBOOTED", "", { lease: L }],
-  ["LEASE_BOOT_UNCONFIRMED", "", { lease: L }], ["LEASE_HANDOFF_FAILED", "", { lease: L }],
+  ["LEASE_BOOT_UNCONFIRMED", "", { lease: L }], ["LEASE_HANDOFF_FAILED", "", { lease: L, avd: "Pixel" }],
   ["EMULATOR_BOOT_TIMEOUT", "kept", { lease: L, avd: "Pixel", leaseKept: true, log: "/l" }],
   ["EMULATOR_BOOT_TIMEOUT", "not kept", { lease: L, avd: "Pixel", leaseKept: false, log: "/l" }],
   ["EMULATOR_BOOT_TIMEOUT", "unleased", { serial: "emulator-5554" }],
@@ -134,6 +135,16 @@ describe("hints", () => {
       assert.equal(errorHint({ code, details: bad })!.includes("rm -rf"), false, `${code} ${branch}`);
     }
     assert.match(errorHint({ code: "LEASE_EXPIRED", details: { lease: hostile } })!, /--lease ID`/);
+  });
+
+  test("a failure that can last is never answered with retries alone", () => {
+    // ADB_QUERY_FAILED also covers ps, lsof and an unreadable AVD home, which a sandbox can block for good.
+    for (const details of [{}, { records: [entry] }]) {
+      const hint = errorHint({ code: "ADB_QUERY_FAILED", details })!;
+      assert.match(hint, /Retry once.*If it fails again.*user/s);
+      assert.doesNotMatch(hint, /ADB gave/);
+    }
+    assert.match(errorHint({ code: "LEASE_HANDOFF_FAILED", details: { lease: L, avd: "Pixel" } })!, /once.*If it fails again.*another AVD/s);
   });
 
   test("success hints stay quiet when there is nothing to avoid", () => {

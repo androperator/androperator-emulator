@@ -133,9 +133,11 @@ Data: `{released, avd, stopped}`.
 
 Data: `{avd, recovered, records}`. `recovered` is always true in success data
 (every record of the directory was cleared). `records` has one entry per record of the
-directory: `{kind, id, file, action, code, signaled, inconsistent, groupMembers}`,
+directory: `{kind, id, file, action, code, state, signaled, inconsistent, groupMembers}`,
 where `action` is `stopped`, `discarded`, `removed`, `skipped` or `kept`; `code` is
-the reason for `skipped` or `kept` (else null); `signaled` lists the signals sent
+the reason for `skipped` or `kept` (else null); `state` is the record's state when
+recover reached it (null for a corrupt record; a `stopping` lease can be recovered five
+minutes after its stop began); `signaled` lists the signals sent
 for that record (`[]`, `["SIGTERM"]` or `["SIGTERM","SIGKILL"]`); `inconsistent` is
 the SDK file inconsistency or null; `groupMembers` lists PIDs left in a reused group
 or `[]`. A failure carries the same list in `details.records`. Recover runs even when

@@ -92,6 +92,8 @@ export interface RecoverEntry {
   file: string;
   action: "stopped" | "discarded" | "removed" | "skipped" | "kept";
   code: string | null;
+  /** The record's state when recover reached it; null for a corrupt record. */
+  state: string | null;
   signaled: string[];
   inconsistent: string | null;
   groupMembers: number[];
@@ -418,7 +420,7 @@ export class LeaseEngine {
           } else {
             s.write(withState(record as LeaseFileRecord, "failed", { session: null, note: message }));
           }
-          if (still) fail("LEASE_HANDOFF_FAILED", `${record.avd} could not be handed over: ${message}`, { lease: id });
+          if (still) fail("LEASE_HANDOFF_FAILED", `${record.avd} could not be handed over: ${message}`, { lease: id, avd: record.avd });
           fail(code, `${message}; lease ${id} marked failed`, { lease: id });
         }
         const { expected: _e, ...rest } = record;
@@ -699,8 +701,8 @@ export class LeaseEngine {
       // When the host cannot tell, recover still acts on exact recorded identities.
       await this.reconcile(s, path).catch((error) => { if (!isFailure(error, "ADB_QUERY_FAILED")) throw error; });
       const { records, corrupt } = s.of(path);
-      const reconciled: RecoverEntry[] = before.records.filter((b) => !s.find(b.record.id)).map((b) => ({ kind: b.record.kind, id: b.record.id, file: b.file, action: "removed", code: null, signaled: [], inconsistent: null, groupMembers: [] }));
-      const entries: RecoverEntry[] = [...reconciled, ...corrupt.map((c) => ({ kind: "corrupt", id: c.name, file: c.file, action: "skipped" as const, code: "LEASE_CORRUPT_RECORD", signaled: [], inconsistent: null, groupMembers: [] }))];
+      const reconciled: RecoverEntry[] = before.records.filter((b) => !s.find(b.record.id)).map((b) => ({ kind: b.record.kind, id: b.record.id, file: b.file, action: "removed", code: null, state: b.record.state, signaled: [], inconsistent: null, groupMembers: [] }));
+      const entries: RecoverEntry[] = [...reconciled, ...corrupt.map((c) => ({ kind: "corrupt", id: c.name, file: c.file, action: "skipped" as const, code: "LEASE_CORRUPT_RECORD", state: null, signaled: [], inconsistent: null, groupMembers: [] }))];
       for (const original of records) {
         await this.recoverRecord(s, original, entries, async (entry) => {
           const record = original.record as Placed;
@@ -766,7 +768,7 @@ export class LeaseEngine {
    */
   private async recoverRecord(s: Section, stored: StoredRecord, entries: RecoverEntry[], clear: (entry: RecoverEntry) => Promise<void>): Promise<void> {
     const record = stored.record;
-    const entry: RecoverEntry = { kind: record.kind, id: record.id, file: stored.file, action: "kept", code: null, signaled: [], inconsistent: null, groupMembers: [] };
+    const entry: RecoverEntry = { kind: record.kind, id: record.id, file: stored.file, action: "kept", code: null, state: record.state, signaled: [], inconsistent: null, groupMembers: [] };
     entries.push(entry);
     const skip = (code: LeaseFailure["code"]) => { entry.action = "skipped"; entry.code = code; };
     if (record.kind === "lease" && s.staleReason(record) === null) return skip("LEASE_HELD");
@@ -806,7 +808,7 @@ export class LeaseEngine {
    * handled on its own with its filed name as its only alias.
    */
   private async recoverOrphans(s: Section, name: string, filed: StoredRecord[], corrupt: { name: string; file: string }[]) {
-    const entries: RecoverEntry[] = corrupt.map((c) => ({ kind: "corrupt", id: c.name, file: c.file, action: "skipped", code: "LEASE_CORRUPT_RECORD", signaled: [], inconsistent: null, groupMembers: [] }));
+    const entries: RecoverEntry[] = corrupt.map((c) => ({ kind: "corrupt", id: c.name, file: c.file, action: "skipped", code: "LEASE_CORRUPT_RECORD", state: null, signaled: [], inconsistent: null, groupMembers: [] }));
     // The orphan's barrier: nothing ADB lists or `ps` shows runs under its name, and its
     // own launch is not alive.
     const gone = async (launch: Launch | null): Promise<boolean> => {

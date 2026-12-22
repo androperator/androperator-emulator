@@ -14,6 +14,9 @@ const AVD_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const checked = (value: unknown, pattern: RegExp, placeholder: string): string =>
   typeof value === "string" && pattern.test(value) ? value : placeholder;
 
+/** The host could not be checked: ADB, `ps`, `lsof` or the AVD home, for a moment or for good. */
+const CANNOT_TELL = "Retry once in a few seconds. If it fails again, report the message to the user: a sandbox or a permission can block ps, lsof or the AVD folder. Do not restart the ADB server: other tasks share it.";
+
 const TRANSIENT = "It is starting or stopping. Retry shortly, or add `--wait 5m`.";
 
 /** Guidance for a failure of this package, or undefined when the message is enough. `cli` is the command prefix to name. */
@@ -28,7 +31,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
   const restart = `\`${cli} lease restart --lease ${lease}\``;
   const check = `\`${cli} lease check --lease ${lease}\``;
 
-  if (Array.isArray(details.records)) return recoverHint(error.code);
+  if (Array.isArray(details.records)) return recoverHint(error.code, details.records);
   switch (error.code) {
     case "LEASE_HELD": {
       if (!has("holder")) return TRANSIENT;
@@ -77,14 +80,14 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "LEASE_BOOT_UNCONFIRMED":
       return has("lease") ? `Nothing confirms this device is yours right now. Run ${check} again. If it still fails, run ${restart}.` : undefined;
     case "LEASE_HANDOFF_FAILED":
-      return "No lease was granted. Run the acquire again.";
+      return "No lease was granted. Run the acquire again once. If it fails again, acquire another AVD than details.avd with --avd.";
     case "EMULATOR_BOOT_TIMEOUT":
       if (details.leaseKept === true) return `You still hold this lease. Run \`${cli} lease restart --lease ${lease} --boot-timeout 5m\`, or ${release}. details.log has the emulator's output.`;
       if (details.leaseKept === false) return "No lease was kept. Acquire again with `--boot-timeout 5m`. details.log has the emulator's output.";
       return has("serial") ? `It may still be booting. Run \`${cli} wait ${serial} --timeout-ms 300000\`; do not start it again.` : undefined;
     case "LEASE_NOT_GONE":
       if (has("name")) return leftRecord(cli, name, recover);
-      if (has("lease")) return `The emulator may still be running and you still hold the lease. Run ${release}. If that fails too, run ${recover}.`;
+      if (has("lease")) return `The emulator may still be running and you still hold the lease. Run ${release}. If that fails too, wait five minutes, then run ${recover}.`;
       if (has("serial")) return `It may still be shutting down. Check \`${cli} lease status\` before starting or deleting this AVD.`;
       return `The previous holder's emulator may still be running. Use another AVD. Run ${recover} only after the holder or the user confirms that work has stopped.`;
     case "LEASE_COMMAND_TIMEOUT":
@@ -95,7 +98,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
       return "Every emulator port is in use. Release leases you no longer need with --stop, then retry.";
 
     case "ADB_QUERY_FAILED":
-      return "ADB gave no usable answer, so nothing is confirmed. Retry in a few seconds. Do not restart the ADB server: other tasks share it.";
+      return `Nothing is confirmed; the message says which check failed. ${CANNOT_TELL}`;
     case "LEASE_LOCK_TIMEOUT":
       return "Another lease command is running. Retry. Do not kill the processes in details.holders or delete the lock file.";
     case "LEASE_STORE_ERROR":
@@ -134,14 +137,17 @@ const leftRecord = (cli: string, name: string, recover: string) =>
   `Your create or delete left a record. Run ${recover}, then \`${cli} inspect ${name}\` before retrying.`;
 
 /** `lease recover` left something behind: running it again is rarely the answer. */
-function recoverHint(code: string | undefined): string {
+function recoverHint(code: string | undefined, records: Array<{ code?: unknown; state?: unknown } | null>): string {
   switch (code) {
     case "LEASE_HELD":
+      if (records.some((entry) => entry?.code === "LEASE_HELD" && entry.state === "stopping")) {
+        return "This lease is still being stopped. If it is yours, run recover again once five minutes have passed since that stop began. If it is not, use another AVD.";
+      }
       return "Recover does not touch a live lease. Leave it and use another AVD.";
     case "LEASE_RESERVED":
       return "Another command is still starting this AVD. Retry shortly, or use another AVD.";
     case "ADB_QUERY_FAILED":
-      return "Some of it could not be checked, so its record was kept. Retry in a few seconds. Do not restart the ADB server: other tasks share it.";
+      return `Some of it could not be checked, so its record was kept. ${CANNOT_TELL}`;
     case "LEASE_ENDPOINT_MISMATCH":
       return "A record belongs to another ADB server. Use another AVD and report details.records to the user.";
     case "LEASE_NOT_GONE":
