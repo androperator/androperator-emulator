@@ -73,12 +73,13 @@ export function discoverAvds(home: string = leaseAvdHome()): AvdInfo[] {
  * leaves the AVD's directory and `.ini` both absent or both present; a create or
  * replace leaves both present and parseable, or, if it failed cleanly, both absent.
  */
-export function sdkFilesConsistent(record: { operation: "create" | "replace" | "delete"; name: string }, home: string = leaseAvdHome()): boolean {
+export function sdkFilesConsistent(record: { operation: "create" | "replace" | "delete"; name: string; path: string }, home: string = leaseAvdHome()): boolean {
   const ini = join(home, `${record.name}.ini`);
   const pointer = readIni(ini);
   const iniPresent = Object.keys(pointer).length > 0 || isFile(ini);
   const dir = pointer.path ? pointer.path : join(home, `${record.name}.avd`);
-  const dirPresent = isDir(dir);
+  // Without the .ini nothing points at the directory: the record says which one it was.
+  const dirPresent = isDir(dir) || (!iniPresent && isDir(record.path));
   if (record.operation === "delete") return iniPresent === dirPresent;
   if (!iniPresent && !dirPresent) return true;
   return iniPresent && dirPresent && Object.keys(pointer).length > 0 && Object.keys(readIni(join(dir, "config.ini"))).length > 0;

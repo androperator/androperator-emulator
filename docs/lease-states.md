@@ -240,7 +240,8 @@ that reused its ID) is not writing under the lock. Recover reports such members 
 `groupMembers`; a descendant that closed the descriptor and left the group is a
 documented limit. File consistency: for `delete`, the AVD directory and its `.ini` are
 both absent or both present; for `create` and `replace`, both are present and
-parse, or both are absent (the command failed and left nothing). An idle record whose directory still runs is left for the operation's table.
+parse, or both are absent (the command failed and left nothing). When the `.ini` is
+absent, the directory is the record's `path`, or the default one. An idle record whose directory still runs is left for the operation's table.
 
 ### Stop (S)
 

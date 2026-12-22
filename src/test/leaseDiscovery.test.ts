@@ -41,18 +41,31 @@ test("forms follow the Python reference", () => {
 });
 
 test("SDK file consistency", () => {
-  assert.equal(sdkFilesConsistent({ operation: "delete", name: "Gone" }, home), true);
+  const consistent = (operation: "create" | "replace" | "delete", name: string, path = join(home, `${name}.avd`)) => sdkFilesConsistent({ operation, name, path }, home);
+  assert.equal(consistent("delete", "Gone"), true);
   writeAvd("Half", "x=1\n");
   rmSync(join(home, "Half.ini"));
-  assert.equal(sdkFilesConsistent({ operation: "delete", name: "Half" }, home), false);
-  assert.equal(sdkFilesConsistent({ operation: "create", name: "Half" }, home), false);
+  assert.equal(consistent("delete", "Half"), false);
+  assert.equal(consistent("create", "Half"), false);
   // A create or replace that failed without leaving anything has nothing to reconcile.
-  assert.equal(sdkFilesConsistent({ operation: "create", name: "Never" }, home), true);
-  assert.equal(sdkFilesConsistent({ operation: "replace", name: "Never" }, home), true);
+  assert.equal(consistent("create", "Never"), true);
+  assert.equal(consistent("replace", "Never"), true);
   writeFileSync(join(home, "Pointer.ini"), `path=${join(home, "Pointer.avd")}\n`);
-  assert.equal(sdkFilesConsistent({ operation: "create", name: "Pointer" }, home), false);
+  assert.equal(consistent("create", "Pointer"), false);
+  // The AVD's directory is the record's, which need not be the default one: interrupted
+  // after the .ini went but before the directory did, nothing is settled.
+  const elsewhere = join(home, "elsewhere", "Moved.avd");
+  mkdirSync(elsewhere, { recursive: true });
+  assert.equal(consistent("delete", "Moved", elsewhere), false);
+  assert.equal(consistent("replace", "Moved", elsewhere), false);
+  rmSync(elsewhere, { recursive: true });
+  assert.equal(consistent("delete", "Moved", elsewhere), true);
+  assert.equal(consistent("replace", "Moved", elsewhere), true);
+  // A finished replace may have moved the AVD to the default directory.
+  writeAvd("Moved", "x=1\n");
+  assert.equal(consistent("replace", "Moved", elsewhere), true);
   writeAvd("Whole", "x=1\n");
-  assert.equal(sdkFilesConsistent({ operation: "create", name: "Whole" }, home), true);
+  assert.equal(consistent("create", "Whole"), true);
 });
 
 test("the AVD home resolves symlinks, so it compares equal to discovered directories", () => {
