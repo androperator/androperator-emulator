@@ -387,6 +387,13 @@ describe("the Desktop Head Unit", () => {
     assert.doesNotMatch(hint, /^Another task holds/);
   });
 
+  test("takes every serial that a lease reports, also a Wi-Fi name with a space", async () => {
+    host.addPhone(S22, { serial: WIFI });
+    const { lease, serial } = await acquire();
+    assert.equal(serial, WIFI);
+    assert.equal(await headUnit(serial, lease), true);
+  });
+
   test("never offers the hardware serial of a phone on Wi-Fi as the serial dhu-start needs", async () => {
     host.addPhone(S22, { serial: "10.0.0.5:5555" });
     const { lease } = await acquire();

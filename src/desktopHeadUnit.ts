@@ -33,8 +33,9 @@ export async function installDesktopHeadUnit(config: RuntimeConfig) {
   return status;
 }
 
+/** Spaces are allowed: a phone's Wi-Fi name can contain one. */
 function validateSerial(serial: string) {
-  if (!serial.trim() || serial.startsWith("-") || /[\s\x00]/.test(serial)) throw { code: "INVALID_ARGUMENT", message: "A nonblank ADB device serial is required." };
+  if (!serial.trim() || serial.startsWith("-") || /[\x00-\x1f\x7f]/.test(serial)) throw { code: "INVALID_ARGUMENT", message: "A nonblank ADB device serial is required." };
 }
 
 /** On supported Macs, refuses a phone that is on hold or leased; its holder passes `lease`. */

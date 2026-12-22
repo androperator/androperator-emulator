@@ -80,7 +80,9 @@ test("DHU refuses unavailable devices before forwarding", async () => {
     f.runner.queueResult({ code: 1, stdout: "", stderr: "unauthorized" });
     await assert.rejects(runDesktopHeadUnit(f.config, "phone"), { code: "DHU_DEVICE_UNAVAILABLE" });
     assert.equal(f.runner.calls.length, 1);
-    await assert.rejects(runDesktopHeadUnit(f.config, "-bad"), { code: "INVALID_ARGUMENT" });
+    for (const bad of ["-bad", "", " ", "a\tb", "a\nb", "a\0b"]) {
+      await assert.rejects(runDesktopHeadUnit(f.config, bad), { code: "INVALID_ARGUMENT" });
+    }
   } finally { await rm(f.sdkRoot, { recursive: true, force: true }); }
 });
 
