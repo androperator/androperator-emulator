@@ -107,7 +107,7 @@ Durations need a unit (`90s`, `30m`, `2h`). `lease acquire --wait 15m` waits for
 AVD; give the command a time limit longer than `--wait` plus `--boot-timeout`, since
 stopping it during a boot leaves a lease that `lease status` still lists.
 
-Leases live in `~/.androperator/emulators`, shared by every tool on the account.
+Leases live in `~/.androperator/devices`, shared by every tool on the account.
 Every lifecycle command respects them: `start`, `stop`, `create`, `delete` and
 `storage` refuse an AVD another holder leases. `start NAME --lease ID` and
 `stop --serial S --lease ID` act as the holder. On Linux and Intel Macs the

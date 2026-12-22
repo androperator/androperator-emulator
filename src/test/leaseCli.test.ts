@@ -81,7 +81,7 @@ test("lease commands without working leases fail as operations, never as an empt
 test("--version reports the lease root, and the lease capability only where leases work", { skip: staged }, () => {
   const { envelope } = run(["--version"]);
   const data = envelope.data as { capabilities: string[]; leaseRoot?: string; leaseSchema?: number };
-  assert.ok(data.leaseRoot && data.leaseRoot.endsWith("/.androperator/emulators"));
+  assert.ok(data.leaseRoot && data.leaseRoot.endsWith("/.androperator/devices"));
   // No helper is staged beside the test build.
   assert.equal(data.capabilities.includes("lease"), false);
   assert.equal(data.leaseSchema, undefined);

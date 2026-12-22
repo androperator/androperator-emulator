@@ -25,7 +25,7 @@ the host boot from `sysctl kern.bootsessionuuid`. `androperator-emulator --versi
   "protocolVersion": 1,
   "capabilities": ["catalog.profiles", "catalog.images", "dhu", "lease"],
   "leaseSchema": 2,
-  "leaseRoot": "/Users/me/.androperator/emulators"
+  "leaseRoot": "/Users/me/.androperator/devices"
 }
 ```
 

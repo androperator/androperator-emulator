@@ -18,7 +18,7 @@ keeps today's unleased behavior, and `lease` commands fail with
 
 | Term | Meaning |
 | --- | --- |
-| Root | `~/.androperator/emulators/`, resolved from the account's home directory (`getpwuid`), never from the environment. It holds `fleet.lock`, `leases/`, `logs/` and, when on, `maintenance`. Directories are mode 0700, files 0600. Tests inject a root only through the library's test fixture API. Network filesystems are refused. |
+| Root | `~/.androperator/devices/`, resolved from the account's home directory (`getpwuid`), never from the environment. It holds `fleet.lock`, `leases/`, `logs/` and, when on, `maintenance`. Directories are mode 0700, files 0600. Tests inject a root only through the library's test fixture API. Network filesystems are refused. |
 | Fleet lock | An exclusive `flock` on `fleet.lock`, taken through `lease-helper lock`. Every read that justifies a mutation, and the mutation itself, happen in one lock section. |
 | AVD directory | The realpath of an AVD's content directory. Names that resolve to one directory are **aliases**; they share one emulator and one record. |
 | Record | `leases/<name>.json`. Records are filed under a name and matched to AVDs by directory. |
@@ -779,7 +779,7 @@ unless the owner asks them to. Phone leases and holds apply on this Mac only.
 
 ## Deviations from the Python reference
 
-1. Root is `~/.androperator/emulators/` with no environment override; schema 2;
+1. Root is `~/.androperator/devices/` with no environment override; schema 2;
    Python never reads it. The Python store is drained and fenced before activation
    (host procedure, phase 6).
 2. Idle handoff checks the endpoint.
