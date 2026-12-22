@@ -43,7 +43,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
       if (has("phone")) {
         return stale
           ? `This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise ask the user. Run \`${cli} lease acquire --phone ${phone} --reclaim --purpose P\` only after the holder or the user confirms that work has stopped.`
-          : `This phone is leased. If the lease is your own (\`${cli} lease status\` shows its worktree and purpose), keep using it: dhu-start takes its ID with --lease. If it is not, do not use its ID: wait with \`${cli} lease acquire --phone ${phone} --wait 15m --purpose P\`, or ask the user. Expiry alone does not free it.`;
+          : `This phone is leased. If the lease is your own (\`${cli} lease status\` shows its worktree and purpose), use its ID: \`${cli} dhu-start ${phone} --lease ID\`. If it is not, do not use its ID: run \`${cli} lease acquire --phone ${phone} --wait 15m --purpose P\` once, and if that fails too, ask the user. Expiry alone does not free it.`;
       }
       return stale
         ? `This lease is stale, but its holder may still be working. If it is your own, renew or release it. Otherwise use another AVD. Only after the holder or the user confirms that work has stopped, run ${acquire(`--avd ${name} --reclaim `)}, or ${recover} if that AVD was deleted.`
@@ -81,7 +81,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "LEASE_MARKER_FAILED":
       return `You still hold this lease. Run ${restart} to boot it again. If restart is refused, or you are done, run ${release}.`;
     case "LEASE_WRONG_DEVICE":
-      if (has("phone")) return `This lease holds a phone, which leases never start, stop or restart. Omit --avd and --stop, and use a serial from ${check}.`;
+      if (has("phone")) return `This lease holds a phone, which leases never start, stop or restart. Use only a serial from ${check}. When done, run \`${cli} lease release --lease ${lease}\`.`;
       if (has("serial") || has("avd")) return "Use only the device this lease holds, given in details.";
       return noLongerCovers(cli, lease, acquire(""));
     case "LEASE_REBOOTED":
