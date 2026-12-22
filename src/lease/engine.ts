@@ -153,7 +153,7 @@ export class LeaseEngine {
         s.remove(s.require(record.id));
         return { kind: "boot" };
       }
-      if (await s.see.ownLaunchAlive(record.launch) && !(await s.see.ownLaunchRegistered(record, s.records))) {
+      if (await s.see.ownLaunchAlive(record.launch) && !(await s.ownLaunchRegistered(record))) {
         // A launch that registered before but is not listed now may only be behind a
         // restarted ADB server: that is "cannot tell", not a case for recover's signals.
         if (record.launch!.registered) return { kind: "blocked", failure: failure("ADB_QUERY_FAILED", `${avd.name}'s registered emulator is not listed right now; retry`, { serial: record.serial }) };
@@ -404,7 +404,7 @@ export class LeaseEngine {
       try {
         const listed = await s.see.listedFor(record.path);
         if (!listed.some((entry) => entry.serial === record.serial)) return giveUp("LEASE_BOOT_UNCONFIRMED", `${record.serial} does not run ${record.avd}`);
-        if (record.launch && !(await s.see.ownLaunchRegistered(record, s.records))) return giveUp("LEASE_BOOT_UNCONFIRMED", `${record.serial} is not served by this lease's launch`);
+        if (record.launch && !(await s.ownLaunchRegistered(record))) return giveUp("LEASE_BOOT_UNCONFIRMED", `${record.serial} is not served by this lease's launch`);
         const before = await s.see.bootId(record.serial);
         const write = await s.see.shell(record.serial, `echo ${id} > ${MARKER} && cat ${MARKER}`);
         if (write.exitCode !== 0 || write.stdout.trim() !== id) return giveUp("LEASE_MARKER_FAILED", `Could not write the lease marker on ${record.serial}`);
@@ -894,7 +894,11 @@ export class LeaseEngine {
         replaced = stored;
       } else if (record) fail("LEASE_RESERVED", `${avd.name} is reserved`, { record: record.id });
       const listed = await s.see.listedFor(avd.path);
-      if (listed.length) return { existing: listed[0].serial };
+      if (listed.length) {
+        // Unleased use from here on: an idle record from an earlier boot must not outlive it.
+        if (replaced) s.remove(replaced);
+        return { existing: listed[0].serial };
+      }
       if (await s.see.isRunning(avd.path, s.records)) fail("EMULATOR_ALREADY_RUNNING", `${avd.name} is starting or stopping; retry`);
       const port = await s.allocatePort(null, new Set(replaced ? [replaced.record.id] : []));
       const options = managedOptions(ORDINARY_MODE_OPTIONS[request.mode ?? "cold"], { window: !request.headless, audio: !request.headless }, request.options ?? []);
@@ -1162,7 +1166,14 @@ export class LeaseEngine {
         if (s.of(target.path).records.length || s.of(target.path).corrupt.length || this.claimedElsewhere(s, target.serial, target.avd)) changed();
         if (target.authority.launch && !(await s.see.matches(target.authority.launch))) changed();
       }
-      if (!(await s.see.inSession(target.serial, target.path, target.session, s.records).catch(() => false))) changed();
+      let same: boolean;
+      try {
+        same = await s.see.inSession(target.serial, target.path, target.session, s.records);
+      } catch (error) {
+        if (!isFailure(error)) throw error;
+        fail("ADB_QUERY_FAILED", `Could not confirm ${target.serial} before the write; nothing was sent: ${error.message}`, { serial: target.serial });
+      }
+      if (!same) changed();
       const result = await s.lock.heldShell(target.serial, `settings put ${setting.namespace} ${setting.key} '${setting.value}'`);
       // Without an exit status from the guest (timed out, or the connection was cut) the
       // write may have landed, or may still land after the lock is released.

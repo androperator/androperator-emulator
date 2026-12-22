@@ -640,6 +640,53 @@ describe("registration and hung emulators", () => {
     assert.equal(records().length, 0);
   });
 
+  test("a refused reclaim records the registration it found, so the AVD is usable once its emulator exits", async () => {
+    host.addAvd("Pixel");
+    const first = await acquire({ avd: "Pixel", ttlSeconds: 60 });
+    // The starter died during the boot, before any section saw the registration.
+    const { session: _s, ...rest } = record("Pixel") as Record<string, any>;
+    void _s;
+    writeFileSync(join(root, "leases", "Pixel.json"), JSON.stringify({ ...rest, state: "booting", session: null, expected: null, launch: { ...rest.launch, registered: false } }));
+    await host.sleep(120_000);
+    await rejects(acquire({ avd: "Pixel", reclaim: true }), "LEASE_RUNNING_UNLEASED");
+    assert.equal((record("Pixel") as Record<string, any>).launch.registered, true);
+    host.stopEmulator(host.emulator(first.serial)!);
+    assert.equal((await acquire({ avd: "Pixel", reclaim: true })).reclaimed, first.lease);
+  });
+
+  test("a settings write that cannot read the device says so, and the target stays good", async () => {
+    host.addAvd("Pixel");
+    const lease = await acquire({ avd: "Pixel" });
+    const emulator = host.emulator(lease.serial)!;
+    const target = await engine.pinTarget({ lease: lease.lease });
+    const write = () => engine.writeDeviceSetting(target, { namespace: "global", key: "k", value: "1" });
+    for (const [fault, repair] of [
+      [() => { host.adbFails = true; }, () => { host.adbFails = false; }],
+      [() => { emulator.guestOk = false; }, () => { emulator.guestOk = true; }],
+    ]) {
+      fault();
+      const error = await rejects(write(), "ADB_QUERY_FAILED");
+      assert.equal((error.details as Record<string, unknown> | undefined)?.mayHaveApplied, undefined, "nothing was sent");
+      assert.deepEqual(emulator.settings, {});
+      repair();
+    }
+    await write();
+    assert.equal(emulator.settings["global/k"], "1");
+    emulator.bootId = host.newBootId();
+    await rejects(write(), "LEASE_TARGET_CHANGED");
+  });
+
+  test("starting an idle AVD that rebooted since its release puts it in unleased use", async () => {
+    host.addAvd("Pixel");
+    const { lease, serial } = await acquire({ avd: "Pixel" });
+    await engine.release({ lease });
+    host.emulator(serial)!.bootId = host.newBootId();
+    const started = await engine.startOrdinary({ name: "Pixel" });
+    assert.deepEqual([started.serial, started.started], [serial, false]);
+    assert.deepEqual(records(), []);
+    await engine.pinTarget({ serial });
+  });
+
   test("an ADB outage over a registered launch changes nothing", async () => {
     host.addAvd("Pixel");
     const first = await acquire({ avd: "Pixel" });

@@ -105,7 +105,7 @@ export class Section {
     await this.see.adb();
     await this.see.ps();
     const placedFirst = { ...record, launch } as Placed & { launch: Launch | null };
-    if (launch && !launch.registered && (await this.see.ownLaunchRegistered(placedFirst, records))) await this.noteRegistered(record);
+    if (launch && !launch.registered) await this.ownLaunchRegistered(placedFirst);
     if (record.session) {
       try {
         if (await this.inRecordedSession(record as Placed & { session: Session })) return "ours";
@@ -114,8 +114,7 @@ export class Section {
       }
     }
     const placed = { ...record, launch } as Placed & { launch: Launch | null };
-    const registeredNow = await this.see.ownLaunchRegistered(placed, records);
-    if (registeredNow && launch && !launch.registered) await this.noteRegistered(record);
+    const registeredNow = await this.ownLaunchRegistered(placed);
     if ((record.session === null || record.state === "stopping") && registeredNow) return "own-registered";
     if (!registeredNow && (await this.see.ownLaunchAlive(launch))) {
       if (launch!.registered) fail("ADB_QUERY_FAILED", `The emulator for ${record.avd} is registered but not listed right now; retry`, { serial: record.serial });
@@ -124,9 +123,18 @@ export class Section {
     return (await this.see.isRunning(record.path, records)) ? "foreign" : "absent";
   }
 
-  /** Sets launch.registered when the serial's emulator process runs the launch's QEMU binary. */
-  async noteRegistered(record: Placed): Promise<void> {
-    const launch = (record as { launch?: Launch | null }).launch;
+  /**
+   * Own launch registered. The first section that finds it, whatever its operation, sets
+   * `launch.registered` before it acts: a starter that died during the boot never did.
+   */
+  async ownLaunchRegistered(record: Placed & { launch: Launch | null }): Promise<boolean> {
+    if (!(await this.see.ownLaunchRegistered(record, this.records))) return false;
+    this.noteRegistered(record);
+    return true;
+  }
+
+  private noteRegistered(record: Placed & { launch: Launch | null }): void {
+    const launch = record.launch;
     if (!launch || launch.registered) return;
     const stored = this.find(record.id);
     if (!stored) return;

@@ -108,7 +108,7 @@ never none. An unreadable `leases/` directory is an error, never an empty fleet.
    record exists for its directory after [reconcile](#reconcile).
 6. A record is removed only after the gone barrier, except:
    - an `idle` record replaced by its successor (a handoff, or a guarded ordinary
-     start returning that running emulator);
+     start returning the AVD's running emulator);
    - discarding ownership of a [foreign](#classifications) emulator (never for a
      `stopping` record);
    - removing an ordinary or lease record whose own launch is registered, once
@@ -576,7 +576,7 @@ start with maintenance off.
 | conflict, corrupt | any | refuse `LEASE_CONFLICTING_RECORDS` / `LEASE_CORRUPT_RECORD` |
 | `lease` (any state) | any | refuse `LEASE_HELD` (use `start NAME --lease ID`) |
 | `idle` | the device is in its session | return that serial with `started: false`, and remove the idle record (the emulator is now in unleased use) |
-| `idle` (left by reconcile) | otherwise | treat as "none"; the idle record is removed after the successor is written |
+| `idle` (left by reconcile) | otherwise | treat as "none"; the idle record is removed after the successor is written, or before the serial of an emulator from a later boot is returned |
 | any other record | any | refuse `LEASE_RESERVED` |
 | none | ADB lists it | return the existing serial with `started: false` |
 | none | running, ADB does not list it | refuse `EMULATOR_ALREADY_RUNNING` ("starting or stopping; retry") |
@@ -652,7 +652,8 @@ expired; unleased: the directory still has no record and no record of any direct
 rechecks that the handle's launch process identity still matches), and the device
 is in the pinned session. Then the write runs as a held command through the held
 device client. Any mismatch refuses `LEASE_TARGET_CHANGED`, and the target is not
-reused.
+reused. If the device cannot be read, the write fails `ADB_QUERY_FAILED`, nothing is sent and
+the target stays valid.
 
 ## Documented limits
 
