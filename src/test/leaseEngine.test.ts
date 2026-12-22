@@ -1591,6 +1591,20 @@ describe("phase 3: what a refusal tells the caller", () => {
     }
   });
 
+  test("an ordinary start whose guest stays offline is stopped by following the hint", async () => {
+    host.addAvd("Pixel");
+    host.runEmulator("Pixel", 5556);
+    hangGuest("emulator-5556", "offline");
+    const error = await rejects(engine.startOrdinary({ name: "Pixel", bootTimeoutSeconds: 30 }), "EMULATOR_BOOT_TIMEOUT");
+    const hint = errorHint(error as { code: string })!;
+    // `status` lists only emulators that answer, so it cannot show that this one is gone.
+    assert.doesNotMatch(hint, /emulator status|is gone/);
+    assert.match(hint, /if you started it, run `[^`]*stop --serial emulator-5556`/);
+    await engine.stopOrdinary({ serial: "emulator-5556" });
+    assert.equal(host.emulator("emulator-5556"), undefined);
+    assert.equal((await engine.startOrdinary({ name: "Pixel" })).started, true);
+  });
+
   test("recover on another holder's live lease is told to leave it", async () => {
     host.addAvd("Pixel");
     await acquire({ avd: "Pixel" });

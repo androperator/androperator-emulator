@@ -85,7 +85,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "EMULATOR_BOOT_TIMEOUT":
       if (details.leaseKept === true) return `You still hold this lease. Run \`${cli} lease restart --lease ${lease} --boot-timeout 5m\` once. If that fails too, run ${release} and report details.log, the emulator's output, to the user.`;
       if (details.leaseKept === false) return "No lease was kept. Acquire again once with --boot-timeout 5m. If that fails too, use another AVD and report details.log, the emulator's output, to the user.";
-      return has("serial") ? `It may still be booting. Run \`${cli} wait ${serial} --timeout-ms 300000\` once. If that fails too, run \`${cli} status\`. If ${serial} is not listed, its emulator is gone. If it is listed and you started it, stop it with \`${cli} stop --serial ${serial}\`. Start the AVD again once at most, then report it to the user.` : undefined;
+      return has("serial") ? `It may still be booting. Run \`${cli} wait ${serial} --timeout-ms 300000\` once. If that fails too and if you started it, run \`${cli} stop --serial ${serial}\`, then start the AVD again once. If it still does not boot, or you did not start it, leave it and report it to the user.` : undefined;
     case "LEASE_NOT_GONE":
       if (has("name")) return leftRecord(cli, name, recover);
       if (has("lease")) return `The emulator may still be running and you still hold the lease. Run ${release}. If that fails too, wait five minutes, then run ${recover}.`;
