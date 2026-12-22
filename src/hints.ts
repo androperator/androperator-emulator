@@ -80,7 +80,7 @@ export function errorHint(error: { code?: string; details?: unknown }, cli: stri
     case "LEASE_MARKER_FAILED":
       return `You still hold this lease. Run ${restart} to boot it again. If restart is refused, or you are done, run ${release}.`;
     case "LEASE_WRONG_DEVICE":
-      if (has("phone")) return `This lease holds a phone: omit --avd and --stop, and use a serial from ${check}.`;
+      if (has("phone")) return `This lease holds a phone, which leases never start, stop or restart. Omit --avd and --stop, and use a serial from ${check}.`;
       if (has("serial") || has("avd")) return "Use only the device this lease holds, given in details.";
       return noLongerCovers(cli, lease, acquire(""));
     case "LEASE_REBOOTED":

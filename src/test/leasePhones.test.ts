@@ -204,15 +204,15 @@ describe("phone leases", () => {
     host.addPhone(S22);
     host.addPhone("OTHER");
     const { lease } = await acquire();
-    await rejects(pkg.restartLease(config, { lease }), "LEASE_WRONG_DEVICE");
-    await rejects(pkg.releaseLease(config, { lease, stop: true }), "LEASE_WRONG_DEVICE");
-    await rejects(pkg.stopEmulator(config, { serial: "emulator-5554", lease }), "LEASE_WRONG_DEVICE");
+    assert.equal((await rejects(pkg.restartLease(config, { lease }), "LEASE_WRONG_DEVICE")).details.phone, S22);
+    assert.equal((await rejects(pkg.releaseLease(config, { lease, stop: true }), "LEASE_WRONG_DEVICE")).details.phone, S22);
+    assert.equal((await rejects(pkg.stopEmulator(config, { serial: "emulator-5554", lease }), "LEASE_WRONG_DEVICE")).details.phone, S22);
     host.addAvd("Pixel");
-    await rejects(pkg.startEmulator(config, { name: "Pixel", lease }), "LEASE_WRONG_DEVICE");
+    assert.equal((await rejects(pkg.startEmulator(config, { name: "Pixel", lease }), "LEASE_WRONG_DEVICE")).details.phone, S22);
     assert.deepEqual(host.launches, []);
-    await rejects(pkg.pinTarget(config, { lease }), "LEASE_WRONG_DEVICE");
-    await rejects(pkg.checkLease(config, { lease, serial: "OTHER" }), "LEASE_WRONG_DEVICE");
-    await rejects(pkg.checkLease(config, { lease, avds: ["Pixel"] }), "LEASE_WRONG_DEVICE");
+    assert.equal((await rejects(pkg.pinTarget(config, { lease }), "LEASE_WRONG_DEVICE")).details.phone, S22);
+    assert.equal((await rejects(pkg.checkLease(config, { lease, serial: "OTHER" }), "LEASE_WRONG_DEVICE")).details.phone, S22);
+    assert.equal((await rejects(pkg.checkLease(config, { lease, avds: ["Pixel"] }), "LEASE_WRONG_DEVICE")).details.phone, S22);
     assert.equal((await pkg.checkLease(config, { lease, serial: S22 })).lease, lease);
   });
 

@@ -118,7 +118,12 @@ export class PhoneLeases {
   /** Whether this ID is, or was until a hold ended it, a phone lease. Decides only where a
    *  request goes: every operation reads the record again under the lock. */
   knows(lease: string): boolean {
-    return this.store.readPhones().records.some(({ record: r }) => (r.kind === "phone" ? r.id : r.endedLease) === lease);
+    return this.phoneOf(lease) !== undefined;
+  }
+
+  /** The hardware serial of the phone this ID leases, or leased until a hold ended it. */
+  phoneOf(lease: string): string | undefined {
+    return this.store.readPhones().records.find(({ record: r }) => (r.kind === "phone" ? r.id : r.endedLease) === lease)?.record.phone;
   }
 
   private leaseOf(lease: string): PhoneLeaseRecord {

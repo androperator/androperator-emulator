@@ -503,7 +503,8 @@ export class LeaseEngine {
 
   private leaseOf(s: Section, id: string): StoredRecord & { record: LeaseRecord } {
     const stored = s.find(id);
-    if (!stored && this.phones.knows(id)) fail("LEASE_WRONG_DEVICE", `Lease ${id} holds a phone, not an emulator`, { lease: id });
+    const phone = stored ? undefined : this.phones.phoneOf(id);
+    if (phone !== undefined) fail("LEASE_WRONG_DEVICE", `Lease ${id} holds a phone, not an emulator`, { lease: id, phone });
     if (!stored || stored.record.kind !== "lease") fail("LEASE_NOT_FOUND", `No lease ${id}`, { lease: id });
     return stored as StoredRecord & { record: LeaseRecord };
   }
